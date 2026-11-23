@@ -42,6 +42,7 @@ const destinationError = ref('')
 const notice = ref('')
 const editor = ref(null)
 const editorError = ref('')
+const editorFieldErrors = ref({})
 const busy = computed(() => masterSaving.value || destinationSaving.value || Boolean(editor.value))
 const activeWarehouses = computed(() => warehouses.value.filter((warehouse) => warehouse.is_active))
 const selectedWarehouse = computed(() => warehouses.value.find((warehouse) => warehouse.id === warehouseId.value))
@@ -145,6 +146,7 @@ onMounted(async () => {
 
 function openEditor(kind, record = null) {
     editorError.value = ''
+    editorFieldErrors.value = {}
     editor.value = {
         kind,
         id: record?.id,
@@ -161,6 +163,7 @@ async function submitMaster() {
     const payload = { code, name, is_active }
     masterSaving.value = true
     editorError.value = ''
+    editorFieldErrors.value = {}
     notice.value = ''
     try {
         if (kind === 'location') {
@@ -176,6 +179,7 @@ async function submitMaster() {
         editor.value = null
         notice.value = kind === 'location' ? 'Lokasi tersimpan.' : 'Gudang tersimpan.'
     } catch (error) {
+        editorFieldErrors.value = error.response?.data?.errors ?? {}
         editorError.value = errorMessage(error, 'Perubahan gagal disimpan.')
     } finally {
         masterSaving.value = false
@@ -324,12 +328,13 @@ async function submitDestination(clear = false) {
                         <input v-model.trim="editor.name" required maxlength="255" :class="selectClass" />
                     </label>
                     <label v-if="editor.kind === 'location'" class="block space-y-1.5 font-medium">Tipe lokasi
-                        <select v-model="editor.type" :class="selectClass">
+                        <select v-model="editor.type" :aria-invalid="Boolean(editorFieldErrors.type?.[0])" :class="selectClass">
                             <option v-for="(label, value) in types" :key="value" :value="value">{{ label }}</option>
                         </select>
+                        <p v-if="editorFieldErrors.type?.[0]" role="alert" data-testid="location-type-error" class="text-xs font-normal text-rose-700">{{ editorFieldErrors.type[0] }}</p>
                     </label>
                     <label class="flex items-center gap-2 font-medium"><input v-model="editor.is_active" type="checkbox" /> Aktif</label>
-                    <p v-if="editorError" role="alert" class="text-sm text-rose-700">{{ editorError }}</p>
+                    <p v-if="editorError && !(editor.kind === 'location' && editorFieldErrors.type?.[0])" role="alert" class="text-sm text-rose-700">{{ editorError }}</p>
                     <div class="flex justify-end gap-2 pt-2">
                         <BaseButton type="button" variant="secondary" size="sm" :disabled="masterSaving" @click="editor = null">Batal</BaseButton>
                         <BaseButton type="submit" size="sm" :disabled="masterSaving">{{ masterSaving ? 'Menyimpan...' : 'Simpan' }}</BaseButton>

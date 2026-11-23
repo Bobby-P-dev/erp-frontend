@@ -1,29 +1,77 @@
+import { useAuthStore } from '../../stores/auth.js'
+import {
+    STOCK_PERMISSIONS,
+    canAccessStockWorkspace,
+    hasStockPermission,
+} from '../../services/stockInventoryServices.js'
+
+const requireStockAccess = (extraPermissions = []) => () => {
+    const auth = useAuthStore()
+    if (!canAccessStockWorkspace(auth)) {
+        return { name: 'user.dashboard' }
+    }
+    if (extraPermissions.some((permission) => !hasStockPermission(auth, permission))) {
+        return { name: 'user.inventory.stock' }
+    }
+}
+
 export const inventoryRoutes = [
     {
         path: '/inventory',
         component: () => import('../../layouts/UserLayouts.vue'),
         meta: {
-            requiresAuth: true
+            requiresAuth: true,
         },
         children: [
             {
                 path: '',
-                redirect: { name: 'user.inventory.goods-receipts' }
+                redirect: { name: 'user.inventory.goods-receipts' },
             },
             {
                 path: 'goods-receipts',
                 name: 'user.inventory.goods-receipts',
                 alias: '/dashboard/inventory/goods-receipts',
                 component: () => import('../../views/inventory/GoodsReceiptListView.vue'),
-                meta: { requiresAuth: true, title: 'Penerimaan Barang (Goods Receipts)' }
+                meta: { requiresAuth: true, title: 'Penerimaan Barang (Goods Receipts)' },
             },
             {
                 path: 'goods-receipts/:id',
                 name: 'user.inventory.goods-receipts.detail',
                 alias: '/dashboard/inventory/goods-receipts/:id',
                 component: () => import('../../views/inventory/GoodsReceiptDetailView.vue'),
-                meta: { requiresAuth: true, title: 'Detail Surat Jalan & Penerimaan Fisik' }
-            }
-        ]
-    }
+                meta: { requiresAuth: true, title: 'Detail Surat Jalan & Penerimaan Fisik' },
+            },
+            {
+                path: 'stock',
+                name: 'user.inventory.stock',
+                component: () => import('../../views/inventory/InventoryStockView.vue'),
+                meta: { requiresAuth: true, title: 'Stok Gudang' },
+                beforeEnter: requireStockAccess(),
+            },
+            {
+                path: 'stock/opening-balances/create',
+                name: 'user.inventory.stock.opening-balances.create',
+                component: () => import('../../views/inventory/StockOpeningBalanceFormView.vue'),
+                meta: { requiresAuth: true, title: 'Buat Saldo Awal Stok' },
+                beforeEnter: requireStockAccess([STOCK_PERMISSIONS.openingBalanceManage]),
+            },
+            {
+                path: 'stock/opening-balances/:id/edit',
+                name: 'user.inventory.stock.opening-balances.edit',
+                component: () => import('../../views/inventory/StockOpeningBalanceFormView.vue'),
+                meta: { requiresAuth: true, title: 'Ubah Draft Saldo Awal Stok' },
+                beforeEnter: requireStockAccess([
+                    STOCK_PERMISSIONS.openingBalanceManage,
+                    STOCK_PERMISSIONS.openingBalanceRead,
+                ]),
+            },
+            {
+                path: 'stock/transfers/create',
+                name: 'user.inventory.stock.transfers.create',
+                component: () => import('../../views/inventory/StockTransferFormView.vue'),
+                meta: { requiresAuth: true, title: 'Transfer Stok Dalam Gudang' },
+                beforeEnter: requireStockAccess([STOCK_PERMISSIONS.transferPost]),
+            },
+        ],
+    },
 ]

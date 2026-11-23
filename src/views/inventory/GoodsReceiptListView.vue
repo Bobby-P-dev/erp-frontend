@@ -13,7 +13,9 @@ import GoodsBulkHandoverModal from '../../components/inventory/GoodsBulkHandover
 
 import { useDataTable } from '../../composables/useDataTable.js'
 import { useFormatter } from '../../composables/useFormatter.js'
+import { useAuthStore } from '../../stores/auth.js'
 import { getGoodsReceipts } from '../../services/inventoryServices.js'
+import { canAccessStockWorkspace } from '../../services/stockInventoryServices.js'
 import {
     Boxes,
     Package,
@@ -26,10 +28,13 @@ import {
     CheckCircle2,
     XCircle,
     Clock,
-    Check
+    Check,
+    Warehouse
 } from '@lucide/vue'
 
 const router = useRouter()
+const authStore = useAuthStore()
+const canViewStockWorkspace = computed(() => canAccessStockWorkspace(authStore))
 const { formatDate, formatDateTime } = useFormatter()
 
 // 1. Data Table Composable
@@ -137,6 +142,15 @@ const getItemSummary = (item) => {
             </div>
 
             <div class="flex items-center flex-wrap gap-2.5">
+                <RouterLink
+                    v-if="canViewStockWorkspace"
+                    :to="{ name: 'user.inventory.stock' }"
+                    class="px-3.5 py-2.5 text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-xl shadow-2xs transition-colors inline-flex items-center gap-2"
+                >
+                    <Warehouse class="w-4 h-4 text-blue-600" />
+                    <span>Stok Gudang</span>
+                </RouterLink>
+
                 <button
                     type="button"
                     @click="showBulkHandoverModal = true"

@@ -152,6 +152,25 @@ const ROUTE_BREADCRUMBS = {
         { label: 'Penerimaan Barang', to: { name: 'user.inventory.goods-receipts' } },
         { label: 'Detail Penerimaan Barang' }
     ],
+    'user.inventory.stock': [
+        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Stok Gudang' }
+    ],
+    'user.inventory.stock.opening-balances.create': [
+        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Stok Gudang', to: { name: 'user.inventory.stock', query: { tab: 'opening-balances' } } },
+        { label: 'Buat Saldo Awal Stok' }
+    ],
+    'user.inventory.stock.opening-balances.edit': [
+        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Stok Gudang', to: { name: 'user.inventory.stock', query: { tab: 'opening-balances' } } },
+        { label: 'Ubah Draft Saldo Awal' }
+    ],
+    'user.inventory.stock.transfers.create': [
+        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Stok Gudang', to: { name: 'user.inventory.stock', query: { tab: 'balances' } } },
+        { label: 'Transfer Stok Dalam Gudang' }
+    ],
 
     // Admin Master Data - Core
     'admin.dashboard': [],

@@ -1,5 +1,7 @@
 # Dokumentasi Pengembangan ERP Frontend
 
+- [Inventory - Workspace Stok Gudang (Sprint 2 Fase 6)](changes/2026-11-20-inventory-sprint-2-phase-6-stock-workspace.md). Workspace `/inventory/stock`, saldo awal, transfer internal, pembalikan mutasi, dan panduan empty-state. 287 tes, build Vite, dan smoke browser Desktop (`1440px`) serta Mobile (`390px`) pada MySQL terisolasi lulus. Menunggu UAT manual & checkpoint.
+
 - [Inventory - Menu Warehouses & Locations](changes/2026-11-19-inventory-sprint-1-phase-4-warehouse-admin.md). Integrasi data master dan penerimaan default. Build, 282 tes, dan uji browser lulus.
 
 - [PR - Pilihan workflow langsung terlihat di modal Ajukan PR](changes/2026-11-19-pr-submit-workflow-visibility.md). Build, 282 tes frontend, dan smoke test browser lulus.
