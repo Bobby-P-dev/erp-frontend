@@ -1,6 +1,7 @@
 import { ref } from 'vue'
 import { createPurchaseOrderFromRequisition, issuePurchaseOrder } from '../../services/purchaseOrderServices.js'
 import { showConfirm, showError, showSuccess } from '../../utils/swal.js'
+import { extractDestinationIssueError } from '../../utils/purchaseOrderDestination.js'
 
 export const canCreateRequisitionPo = pr => pr?.status === 'approved' && (pr?.source?.type === 'rfq_quotation' || pr?.procurement_route === 'direct_supplier')
     && pr.source_po_groups?.some(group => group.can_create)
@@ -10,7 +11,7 @@ export const canIssuePurchaseOrder = po => ['draft', 'approved'].includes(po?.st
 export function usePurchaseOrderActions() {
     const busy = ref(false)
     const activeId = ref(null)
-    const run = async ({ id, title, text, confirmText, request, successTitle, success, refresh }) => {
+    const run = async ({ id, title, text, confirmText, request, successTitle, success, refresh, onError }) => {
         if (busy.value) return false
         busy.value = true
         activeId.value = id
@@ -20,6 +21,9 @@ export function usePurchaseOrderActions() {
             try {
                 response = await request()
             } catch (error) {
+                if (typeof onError === 'function' && await onError(error) === true) {
+                    return false
+                }
                 await showError('Tindakan belum berhasil', 'Muat ulang daftar sebelum mencoba kembali jika hasil belum terkonfirmasi.', error)
                 return false
             }
@@ -49,7 +53,7 @@ export function usePurchaseOrderActions() {
             refresh,
         })
     }
-    const issue = (po, refresh) => {
+    const issue = (po, refresh, options = {}) => {
         if (!canIssuePurchaseOrder(po)) return false
         return run({
             id: po.id,
@@ -60,6 +64,32 @@ export function usePurchaseOrderActions() {
             successTitle: 'PO diterbitkan',
             success: () => 'PO diterbitkan. Pemasok dapat melihat dan mengonfirmasi pesanan di portal.',
             refresh,
+            onError: async (error) => {
+                const parsed = extractDestinationIssueError(error)
+                if (!parsed.isDestinationError) return false
+
+                if (typeof options.onDestinationError === 'function') {
+                    if (options.directRedirect === true) {
+                        options.onDestinationError(parsed)
+                        await showError('Tujuan penerimaan perlu diperbaiki', parsed.summaryMessage)
+                        return true
+                    }
+
+                    const openDelivery = await showConfirm(
+                        'Tujuan penerimaan belum siap',
+                        `${parsed.summaryMessage} Buka tab Pengiriman pada ${po.po_number} untuk memperbaiki tujuan penerimaan?`,
+                        'Buka tab Pengiriman',
+                        'Tutup'
+                    )
+                    if (openDelivery) {
+                        options.onDestinationError(parsed)
+                    }
+                    return true
+                }
+
+                await showError('Tujuan penerimaan belum siap', parsed.summaryMessage)
+                return true
+            },
         })
     }
     return { busy, activeId, createFromRequisition, issue }

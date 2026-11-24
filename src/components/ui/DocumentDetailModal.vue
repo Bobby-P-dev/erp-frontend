@@ -8,10 +8,10 @@ const titleId = useId()
 const dialog = ref(null)
 let previousFocus, previousOverflow, appRoot, previousInert
 const requestClose = () => {
-    if (!dialog.value?.querySelector('[data-detail-busy]') && !document.querySelector('[role="alertdialog"]')) emit('close')
+    if (!dialog.value?.querySelector('[data-detail-busy]') && !document.querySelector('[role="alertdialog"], [data-nested-dialog]')) emit('close')
 }
 const onKeydown = event => {
-    if (document.querySelector('[role="alertdialog"]')) return
+    if (document.querySelector('[role="alertdialog"], [data-nested-dialog]')) return
     if (event.key === 'Escape') {
         event.preventDefault()
         const cancel = dialog.value?.querySelector('[data-detail-cancel]')

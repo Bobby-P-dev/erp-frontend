@@ -1,17 +1,31 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useRouter, useRoute, RouterLink } from 'vue-router'
+import { useAuthStore } from '../../../stores/auth.js'
 import {
     getSupplierPortalPurchaseOrderDetail,
-    acknowledgeSupplierPortalPurchaseOrder
+    acknowledgeSupplierPortalPurchaseOrder,
+    getSupplierPortalPurchaseOrderShipments,
+    cancelSupplierPortalPurchaseOrderShipment
 } from '../../../services/supplierPortalServices.js'
-import { showLoading, showSuccess, showError, showConfirm } from '../../../utils/swal.js'
+import { showLoading, showSuccess, showError, showConfirm, showPrompt } from '../../../utils/swal.js'
 import { formatCurrency, formatDate } from '../../../composables/useFormatter.js'
+import { formatStockQuantity } from '../../../utils/stockQuantity.js'
+import { FULFILLMENT_TYPE_LABELS } from '../../../utils/purchaseOrderDestination.js'
+import {
+    clearPendingShipmentSnapshot,
+    getShippableLines,
+    loadPendingShipmentSnapshot,
+    matchPendingSnapshotWithHistory,
+    parseShipmentSubmitError
+} from '../../../utils/supplierPurchaseOrderShipment.js'
 
 import PageHeader from '../../../components/ui/PageHeader.vue'
 import BaseButton from '../../../components/ui/BaseButton.vue'
 import StatusBadge from '../../../components/ui/StatusBadge.vue'
 import PurchaseOrderItemDetails from '../../../components/purchasing/order/PurchaseOrderItemDetails.vue'
+import SupplierPurchaseOrderShipments from '../../../components/portal/supplier/SupplierPurchaseOrderShipments.vue'
+import SupplierPurchaseOrderShipmentDialog from '../../../components/portal/supplier/SupplierPurchaseOrderShipmentDialog.vue'
 
 import {
     Home,
@@ -29,11 +43,33 @@ import {
 
 const router = useRouter()
 const route = useRoute()
+const authStore = useAuthStore()
 
 const poId = computed(() => route.params.id)
+const accountKey = computed(() => authStore.user?.id || authStore.user?.supplier_id || 'supplier')
+
 const po = ref(null)
 const loading = ref(false)
 const ackSubmitting = ref(false)
+
+const shipmentsData = ref(null)
+const shipmentsLoading = ref(false)
+const shipmentsError = ref('')
+const shipmentsLoaded = ref(false)
+const shipmentDialogOpen = ref(false)
+const pendingSnapshot = ref(null)
+const recoveryNote = ref('')
+const recoveryConflict = ref(false)
+const cancellingShipmentId = ref(null)
+
+let activeContextVersion = 0
+let detailRequestVersion = 0
+let shipmentRequestVersion = 0
+
+const isSameActiveContext = (ctxVersion, requestedPoId, requestedAccount) =>
+    ctxVersion === activeContextVersion
+    && String(poId.value) === String(requestedPoId)
+    && String(accountKey.value) === String(requestedAccount)
 
 const ackForm = ref({
     acknowledged_by_name: '',
@@ -41,26 +77,140 @@ const ackForm = ref({
     vendor_notes: ''
 })
 
+const shippableLines = computed(() =>
+    getShippableLines(shipmentsData.value?.summary || po.value?.shipping_summary)
+)
+
+const receivingDestination = computed(() =>
+    shipmentsData.value?.receiving_destination
+    || po.value?.receiving_destination_snapshot
+    || po.value?.receiving_destination
+    || null
+)
+
 const fetchDetail = async () => {
+    const ctxVersion = activeContextVersion
+    const version = ++detailRequestVersion
+    const requestedPoId = poId.value
+    const requestedAccount = accountKey.value
+    if (!requestedPoId) return
+
     loading.value = true
     try {
-        const res = await getSupplierPortalPurchaseOrderDetail(poId.value)
-        po.value = res.data || res
+        const res = await getSupplierPortalPurchaseOrderDetail(requestedPoId)
+        if (version !== detailRequestVersion || !isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) {
+            return
+        }
+        po.value = res?.data || res
         if (po.value) {
             ackForm.value.acknowledged_by_name = po.value.acknowledged_by_name || po.value.supplier?.contact_name || po.value.supplier?.name || ''
             ackForm.value.expected_delivery_date = po.value.expected_delivery_date || ''
             ackForm.value.vendor_notes = po.value.vendor_notes || ''
         }
     } catch (err) {
-        showError('Gagal Memuat PO', err.response?.data?.message || 'Pesanan Pembelian tidak ditemukan.')
+        if (version !== detailRequestVersion || !isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) {
+            return
+        }
+        const status = err?.response?.status
+        const message = status === 403
+            ? (err?.response?.data?.message || 'Akun supplier Anda tidak aktif atau tidak memiliki akses ke portal ini.')
+            : (err?.response?.data?.message || 'Pesanan Pembelian tidak ditemukan.')
+        showError('Gagal Memuat PO', message)
         router.push({ name: 'supplier.portal.purchase-orders' })
     } finally {
-        loading.value = false
+        if (version === detailRequestVersion) {
+            loading.value = false
+        }
     }
 }
 
-onMounted(() => {
-    fetchDetail()
+const fetchShipments = async () => {
+    const ctxVersion = activeContextVersion
+    const version = ++shipmentRequestVersion
+    const requestedPoId = poId.value
+    const requestedAccount = accountKey.value
+    if (!requestedPoId) return
+
+    shipmentsLoading.value = true
+    shipmentsError.value = ''
+    try {
+        const res = await getSupplierPortalPurchaseOrderShipments(requestedPoId)
+        if (version !== shipmentRequestVersion || !isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) {
+            return
+        }
+        const loadedData = res?.data || res || null
+        shipmentsData.value = loadedData
+        shipmentsLoaded.value = true
+
+        // Reconcile any persisted pending snapshot for the active (accountKey, poId) against authoritative history
+        const currentSnapshot = pendingSnapshot.value || loadPendingShipmentSnapshot(requestedAccount, requestedPoId)
+        if (currentSnapshot) {
+            const match = matchPendingSnapshotWithHistory(currentSnapshot, loadedData)
+            if (match.status === 'confirmed') {
+                const snapUuid = currentSnapshot.payload?.client_request_id
+                clearPendingShipmentSnapshot(requestedAccount, requestedPoId, snapUuid)
+                pendingSnapshot.value = null
+                recoveryNote.value = ''
+                recoveryConflict.value = false
+                shipmentDialogOpen.value = false
+                showSuccess('Pengiriman Terkonfirmasi di Riwayat', match.message)
+            } else if (match.status === 'insufficient') {
+                pendingSnapshot.value = currentSnapshot
+                recoveryNote.value = match.message
+                recoveryConflict.value = false
+            } else if (match.status === 'conflict') {
+                pendingSnapshot.value = currentSnapshot
+                recoveryNote.value = match.message
+                recoveryConflict.value = true
+            } else {
+                pendingSnapshot.value = currentSnapshot
+            }
+        }
+    } catch (err) {
+        if (version !== shipmentRequestVersion || !isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) {
+            return
+        }
+        shipmentsLoaded.value = false
+        shipmentsError.value = err?.response?.data?.message || 'Gagal memuat riwayat pengiriman PO. Silakan muat ulang.'
+    } finally {
+        if (version === shipmentRequestVersion) {
+            shipmentsLoading.value = false
+        }
+    }
+}
+
+const handleRefreshAll = async () => {
+    await Promise.all([fetchDetail(), fetchShipments()])
+}
+
+watch(
+    [poId, accountKey],
+    ([nextPoId, nextAccount]) => {
+        activeContextVersion++
+        detailRequestVersion++
+        shipmentRequestVersion++
+        po.value = null
+        shipmentsData.value = null
+        shipmentsError.value = ''
+        shipmentsLoaded.value = false
+        shipmentDialogOpen.value = false
+        cancellingShipmentId.value = null
+        recoveryNote.value = ''
+        recoveryConflict.value = false
+        pendingSnapshot.value = loadPendingShipmentSnapshot(nextAccount, nextPoId)
+
+        if (nextPoId) {
+            fetchDetail()
+            fetchShipments()
+        }
+    },
+    { immediate: true }
+)
+
+onBeforeUnmount(() => {
+    activeContextVersion++
+    detailRequestVersion++
+    shipmentRequestVersion++
 })
 
 const canAcknowledge = computed(() => {
@@ -80,19 +230,119 @@ const handleAcknowledge = async () => {
     )
     if (!confirmed) return
 
+    const ctxVersion = activeContextVersion
+    const requestedPoId = poId.value
+    const requestedAccount = accountKey.value
     ackSubmitting.value = true
     showLoading('Menyimpan konfirmasi pesanan...')
     try {
-        await acknowledgeSupplierPortalPurchaseOrder(poId.value, ackForm.value)
+        await acknowledgeSupplierPortalPurchaseOrder(requestedPoId, ackForm.value)
+        if (!isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) return
+        await Promise.all([fetchDetail(), fetchShipments()])
+        if (!isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) return
         await showSuccess(
             'Pesanan Berhasil Dikonfirmasi!',
             'Terima kasih. Tim Purchasing PT Padma Soode Indonesia telah menerima konfirmasi kesanggupan pengiriman Anda.'
         )
-        fetchDetail()
     } catch (err) {
+        if (!isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) return
         showError('Gagal Mengonfirmasi PO', err.response?.data?.message || 'Terjadi kesalahan saat menyimpan konfirmasi.')
     } finally {
         ackSubmitting.value = false
+    }
+}
+
+const handleOpenShipmentDialog = () => {
+    pendingSnapshot.value = loadPendingShipmentSnapshot(accountKey.value, poId.value)
+    shipmentDialogOpen.value = true
+}
+
+const handleSnapshotChanged = (snapshot) => {
+    pendingSnapshot.value = snapshot
+    if (!snapshot) {
+        recoveryNote.value = ''
+        recoveryConflict.value = false
+    }
+}
+
+const handleShipmentRecorded = async ({ response, isReplay, poId: originPoId, accountKey: originAccount }) => {
+    const ctxVersion = activeContextVersion
+    const targetPoId = originPoId ?? poId.value
+    const targetAccount = originAccount ?? accountKey.value
+    if (!isSameActiveContext(ctxVersion, targetPoId, targetAccount)) return
+
+    pendingSnapshot.value = null
+    recoveryNote.value = ''
+    recoveryConflict.value = false
+    await Promise.all([fetchDetail(), fetchShipments()])
+    if (!isSameActiveContext(ctxVersion, targetPoId, targetAccount)) return
+
+    const shipmentNo = response?.data?.shipment_number || response?.data?.shipment?.shipment_number || ''
+    if (isReplay) {
+        await showSuccess(
+            'Pengiriman Sudah Tercatat',
+            shipmentNo
+                ? `Pengiriman ${shipmentNo} sudah tersimpan dari percobaan sebelumnya. Tidak ada dokumen duplikat.`
+                : 'Pengiriman dari percobaan sebelumnya sudah tersimpan tanpa duplikasi.'
+        )
+        return
+    }
+
+    await showSuccess(
+        'Pengiriman Berhasil Dicatat',
+        shipmentNo
+            ? `Catatan pengiriman ${shipmentNo} berhasil disimpan dan progres pengiriman telah diperbarui.`
+            : 'Catatan pengiriman berhasil disimpan.'
+    )
+}
+
+const handleCancelShipment = async (shipment) => {
+    if (!shipment?.id || cancellingShipmentId.value) return
+
+    const ctxVersion = activeContextVersion
+    const requestedPoId = poId.value
+    const requestedAccount = accountKey.value
+
+    const promptResult = await showPrompt({
+        title: `Batalkan Pengiriman ${shipment.shipment_number || ''}?`.trim(),
+        text: `Catatan pengiriman surat jalan ${shipment.delivery_note_number || '-'} akan dibatalkan dan sisa kirim PO akan dihitung ulang. Koreksi dilakukan dengan membuat catatan pengiriman baru.`,
+        placeholder: 'Contoh: Salah input jumlah / jadwal pengiriman berubah',
+        confirmText: 'Batalkan Kiriman',
+        cancelText: 'Kembali',
+        isDestructive: true,
+        validator: (value) => {
+            const trimmed = String(value || '').trim()
+            if (!trimmed) return 'Alasan pembatalan wajib diisi.'
+            if (trimmed.length > 1000) return 'Alasan pembatalan maksimal 1000 karakter.'
+            return null
+        }
+    })
+
+    if (!promptResult?.isConfirmed) return
+    if (!isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) return
+
+    cancellingShipmentId.value = shipment.id
+    try {
+        await cancelSupplierPortalPurchaseOrderShipment(requestedPoId, shipment.id, String(promptResult.value).trim())
+        if (!isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) return
+        await Promise.all([fetchDetail(), fetchShipments()])
+        if (!isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) return
+        await showSuccess(
+            'Pengiriman Dibatalkan',
+            `Catatan pengiriman ${shipment.shipment_number || ''} berhasil dibatalkan dan sisa kirim PO telah diperbarui.`
+        )
+    } catch (err) {
+        if (!isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) return
+        const parsed = parseShipmentSubmitError(err)
+        if (parsed.isValidation || parsed.isUnknownOutcome || parsed.isConflict) {
+            await Promise.all([fetchDetail(), fetchShipments()])
+            if (!isSameActiveContext(ctxVersion, requestedPoId, requestedAccount)) return
+        }
+        showError('Gagal Membatalkan Pengiriman', parsed.message)
+    } finally {
+        if (cancellingShipmentId.value === shipment.id) {
+            cancellingShipmentId.value = null
+        }
     }
 }
 </script>
@@ -118,7 +368,7 @@ const handleAcknowledge = async () => {
             </template>
 
             <template #actions>
-                <div class="flex items-center gap-2.5">
+                <div class="flex flex-wrap items-center gap-2">
                     <BaseButton
                         variant="outline"
                         size="sm"
@@ -130,10 +380,10 @@ const handleAcknowledge = async () => {
                     <BaseButton
                         variant="outline"
                         size="sm"
-                        @click="fetchDetail"
-                        :disabled="loading"
+                        @click="handleRefreshAll"
+                        :disabled="loading || shipmentsLoading"
                     >
-                        <RefreshCw class="w-4 h-4 mr-1.5" :class="{ 'animate-spin': loading }" />
+                        <RefreshCw class="w-4 h-4 mr-1.5" :class="{ 'animate-spin': loading || shipmentsLoading }" />
                         Muat Ulang
                     </BaseButton>
                 </div>
@@ -277,10 +527,10 @@ const handleAcknowledge = async () => {
                         </span>
                     </div>
                     <div>
-                        <span class="text-xs text-slate-500 block">Alamat Pengiriman Barang</span>
+                        <span class="text-xs text-slate-500 block">Alamat Pengiriman (Komersial)</span>
                         <span class="text-xs text-slate-700 flex items-start gap-1.5 mt-0.5">
                             <MapPin class="w-3.5 h-3.5 text-slate-400 mt-0.5 shrink-0" />
-                            <span>{{ po.delivery_address || 'Gudang Utama PT Padma Soode Indonesia' }}</span>
+                            <span>{{ po.delivery_address || 'Sesuai dokumen PO' }}</span>
                         </span>
                     </div>
                 </div>
@@ -313,10 +563,27 @@ const handleAcknowledge = async () => {
                 </div>
             </div>
 
+            <!-- Pengiriman, Tujuan Gudang, Progres Material & Riwayat Kiriman -->
+            <SupplierPurchaseOrderShipments
+                :po="po"
+                :history-data="shipmentsData"
+                :loading="shipmentsLoading"
+                :error="shipmentsError"
+                :loaded="shipmentsLoaded"
+                :pending-snapshot="pendingSnapshot"
+                :recovery-note="recoveryNote"
+                :recovery-conflict="recoveryConflict"
+                :cancelling-id="cancellingShipmentId"
+                @reload="fetchShipments"
+                @open-create="handleOpenShipmentDialog"
+                @open-retry="handleOpenShipmentDialog"
+                @cancel-shipment="handleCancelShipment"
+            />
+
             <!-- Items Table -->
             <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
-                <div class="px-6 py-4 border-b border-slate-200 bg-slate-50">
-                    <h3 class="text-sm font-bold text-slate-900">Daftar Barang yang Harus Dikirim</h3>
+                <div class="px-5 py-4 border-b border-slate-200 bg-slate-50 sm:px-6">
+                    <h3 class="text-sm font-bold text-slate-900">Rincian Komersial Item PO</h3>
                 </div>
                 <div class="overflow-x-auto">
                     <table class="w-full text-left border-collapse">
@@ -335,23 +602,34 @@ const handleAcknowledge = async () => {
                             <tr v-for="(item, idx) in po.items" :key="item.id" class="hover:bg-slate-50">
                                 <td class="py-3.5 px-4 text-center font-medium text-slate-600">{{ idx + 1 }}</td>
                                 <td class="py-3.5 px-4">
-                                    <div class="font-bold text-sm text-slate-900">{{ item.item_name }}</div>
+                                    <div class="flex flex-wrap items-center gap-1.5">
+                                        <span class="font-bold text-sm text-slate-900">{{ item.item_name }}</span>
+                                        <span
+                                            v-if="item.fulfillment_type && FULFILLMENT_TYPE_LABELS[item.fulfillment_type]"
+                                            class="inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                                            :class="item.fulfillment_type === 'service'
+                                                ? 'bg-slate-100 text-slate-600'
+                                                : 'bg-blue-50 text-blue-700'"
+                                        >
+                                            {{ FULFILLMENT_TYPE_LABELS[item.fulfillment_type] }}
+                                        </span>
+                                    </div>
                                     <div v-if="item.item_specifications" class="text-xs text-slate-600 mt-0.5">
                                         {{ item.item_specifications }}
                                     </div>
                                     <PurchaseOrderItemDetails v-if="item.pricing_snapshot?.pricing_schema_version > 0" :item="item" />
                                 </td>
                                 <td class="py-3.5 px-4 text-center text-slate-700">{{ item.brand || '-' }}</td>
-                                <td class="py-3.5 px-4 text-right font-mono font-bold text-slate-900">
-                                    {{ Number(item.quantity).toLocaleString('id-ID') }} {{ item.unit?.name || 'Unit' }}
+                                <td class="py-3.5 px-4 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                                    {{ formatStockQuantity(item.quantity) }} {{ item.unit?.code || item.unit?.name || 'Unit' }}
                                 </td>
-                                <td class="py-3.5 px-4 text-right font-mono text-slate-800">
+                                <td class="py-3.5 px-4 text-right font-mono text-slate-800 whitespace-nowrap">
                                     {{ formatCurrency(item.unit_price) }}
                                 </td>
-                                <td class="py-3.5 px-4 text-right font-mono font-bold text-slate-900">
+                                <td class="py-3.5 px-4 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
                                     {{ formatCurrency(item.subtotal) }}
                                 </td>
-                                <td class="py-3.5 px-4 text-center text-slate-700">
+                                <td class="py-3.5 px-4 text-center text-slate-700 whitespace-nowrap">
                                     {{ formatDate(item.expected_delivery_date) || (item.lead_time_days ? `${item.lead_time_days} hari` : '-') }}
                                 </td>
                             </tr>
@@ -359,6 +637,19 @@ const handleAcknowledge = async () => {
                     </table>
                 </div>
             </div>
+
+            <SupplierPurchaseOrderShipmentDialog
+                v-model:open="shipmentDialogOpen"
+                :po="po"
+                :shippable-lines="shippableLines"
+                :receiving-destination="receivingDestination"
+                :account-key="accountKey"
+                :pending-snapshot="pendingSnapshot"
+                :recovery-note="recoveryNote"
+                @recorded="handleShipmentRecorded"
+                @refresh-needed="handleRefreshAll"
+                @snapshot-changed="handleSnapshotChanged"
+            />
         </template>
     </div>
 </template>

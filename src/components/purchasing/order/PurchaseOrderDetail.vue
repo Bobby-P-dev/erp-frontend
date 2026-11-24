@@ -1,21 +1,70 @@
 <script setup>
 import { ref, computed, watch, nextTick } from 'vue'
 import { RouterLink } from 'vue-router'
-import { RefreshCw, Send, Pencil, Ban, ArrowUpRight, CalendarDays, Truck, Coins, Package, FileText, ReceiptText, Info, Wallet, MapPin, MessageSquareText, BadgeCheck } from '@lucide/vue'
-import { showPurchaseOrder, updatePurchaseOrder, cancelPurchaseOrder } from '../../../services/purchaseOrderServices.js'
+import {
+    RefreshCw,
+    Send,
+    Pencil,
+    Ban,
+    ArrowUpRight,
+    CalendarDays,
+    Truck,
+    Coins,
+    Package,
+    FileText,
+    ReceiptText,
+    Info,
+    Wallet,
+    MapPin,
+    MessageSquareText,
+    BadgeCheck,
+    Warehouse,
+    ShieldCheck,
+    ArrowLeftRight,
+    AlertTriangle,
+    AlertCircle,
+} from '@lucide/vue'
+import {
+    showPurchaseOrder,
+    updatePurchaseOrder,
+    cancelPurchaseOrder,
+    getPurchaseOrderShipments,
+} from '../../../services/purchaseOrderServices.js'
 import { usePurchaseOrderActions } from '../../../composables/purchasing/usePurchaseOrderActions.js'
+import { useAuthStore } from '../../../stores/auth.js'
 import { showSuccess, showError, showPrompt } from '../../../utils/swal.js'
 import { formatCurrency, formatDate, formatDateTime } from '../../../composables/useFormatter.js'
+import { formatStockQuantity } from '../../../utils/stockQuantity.js'
+import {
+    canRedirectDestination,
+    canShowVerifyDestination,
+    canVerifyOrRedirectDestination,
+    destinationSourceLabel,
+    formatDestinationLabel,
+    FULFILLMENT_TYPE_LABELS,
+    getEditableClassificationLines,
+    hasGoodsLines,
+    hasUnclassifiedLines,
+    isPureServicePo,
+} from '../../../utils/purchaseOrderDestination.js'
 import BaseButton from '../../ui/BaseButton.vue'
 import BaseTable from '../../ui/BaseTable.vue'
 import StatusBadge from '../../ui/StatusBadge.vue'
 import DocumentWorkflowTracker from '../../approval/DocumentWorkflowTracker.vue'
 import PurchaseOrderItemDetails from './PurchaseOrderItemDetails.vue'
+import PurchaseOrderReceivingDestinationDialog from './PurchaseOrderReceivingDestinationDialog.vue'
+import PurchaseOrderShipmentHistory from './PurchaseOrderShipmentHistory.vue'
 import DocumentActivityTimeline from '../DocumentActivityTimeline.vue'
 
-const props = defineProps({ orderId: { type: [Number, String], required: true } })
+const props = defineProps({
+    orderId: { type: [Number, String], required: true },
+    initialTab: { type: String, default: 'items' },
+    initialIssueError: { type: Object, default: null },
+})
 const emit = defineEmits(['changed'])
+const authStore = useAuthStore()
 const { issue: issueOrder } = usePurchaseOrderActions()
+
 const po = ref(null)
 const loading = ref(false)
 const error = ref('')
@@ -24,21 +73,89 @@ const editing = ref(false)
 const editForm = ref({})
 const editSection = ref(null)
 const editButton = ref(null)
-const activeTab = ref('items')
-const tabs = [{ id: 'items', label: 'Barang & biaya', icon: Package }, { id: 'delivery', label: 'Pengiriman', icon: Truck }, { id: 'documents', label: 'Dokumen & proses', icon: FileText }]
+
+const normalizeTab = (tab) => (['items', 'delivery', 'documents'].includes(tab) ? tab : 'items')
+const activeTab = ref(normalizeTab(props.initialTab))
+const tabs = [
+    { id: 'items', label: 'Barang & biaya', icon: Package },
+    { id: 'delivery', label: 'Pengiriman', icon: Truck },
+    { id: 'documents', label: 'Dokumen & proses', icon: FileText },
+]
+
+// Destination & Shipment History state
+const destinationDialogOpen = ref(false)
+const destinationDialogMode = ref('draft')
+const issueDestinationError = ref(props.initialIssueError || null)
+const shipmentsData = ref(null)
+const shipmentsLoading = ref(false)
+const shipmentsError = ref('')
+const shipmentsLoaded = ref(false)
+
 const legacy = computed(() => ['pending_approval', 'revision_requested', 'rejected'].includes(po.value?.status))
 const canEdit = computed(() => ['draft', 'revision_requested'].includes(po.value?.status))
 const fromApprovedPr = computed(() => Boolean(po.value?.direct_requisition_id) || po.value?.items?.some(item => item.rfq_requisition_allocation_id))
 const canIssue = computed(() => ['draft', 'approved'].includes(po.value?.status))
 const canCancel = computed(() => ['draft', 'revision_requested', 'pending_approval', 'approved', 'issued'].includes(po.value?.status))
+const hasPostIssueStatus = computed(() => ['issued', 'acknowledged', 'partially_received', 'completed', 'cancelled'].includes(po.value?.status))
+
+const pureService = computed(() => isPureServicePo(po.value))
+const poHasGoods = computed(() => hasGoodsLines(po.value))
+const poHasUnclassified = computed(() => hasUnclassifiedLines(po.value))
+const editableDraftClassifications = computed(() => getEditableClassificationLines(po.value, 'draft'))
+const draftNeedsDestination = computed(() =>
+    canEdit.value && !pureService.value && (!po.value?.receiving_location_id || poHasUnclassified.value)
+)
+const activeDestination = computed(() =>
+    po.value?.receiving_destination_snapshot || po.value?.receiving_destination || null
+)
+const destinationBadgeText = computed(() =>
+    destinationSourceLabel(
+        po.value?.receiving_destination_snapshot?.resolved_from || po.value?.receiving_destination?.resolved_from,
+        Boolean(po.value?.receiving_destination_snapshot)
+    )
+)
+const canVerifyHistorical = computed(() => canShowVerifyDestination(po.value, authStore))
+const hasVerifyPermission = computed(() => canVerifyOrRedirectDestination(authStore))
+const shipmentsState = computed(() => ({
+    loaded: shipmentsLoaded.value,
+    loading: shipmentsLoading.value,
+    error: shipmentsError.value,
+    shipments: shipmentsData.value?.shipments || [],
+    summary: shipmentsData.value?.summary || null,
+}))
+const canRedirect = computed(() => canRedirectDestination(po.value, authStore, shipmentsState.value))
+const redirectWaitingForHistory = computed(() =>
+    Boolean(
+        po.value
+        && hasVerifyPermission.value
+        && ['issued', 'acknowledged'].includes(po.value.status)
+        && po.value.receiving_location_id
+        && po.value.receiving_destination_snapshot
+        && poHasGoods.value
+        && !shipmentsLoaded.value
+    )
+)
+
 const money = value => formatCurrency(value, po.value?.currency || 'IDR')
-const columns = [{ key: 'item', label: 'Barang', minWidth: '240px' }, { key: 'quantity', label: 'Jumlah', align: 'right' }, { key: 'price', label: 'Harga satuan', align: 'right' }, { key: 'subtotal', label: 'Subtotal', align: 'right' }]
+const columns = [
+    { key: 'item', label: 'Barang', minWidth: '240px' },
+    { key: 'quantity', label: 'Jumlah', align: 'right' },
+    { key: 'price', label: 'Harga satuan', align: 'right' },
+    { key: 'subtotal', label: 'Subtotal', align: 'right' },
+]
+
 const nextAction = computed(() => {
+    if (po.value?.needs_destination_verification) {
+        return 'PO historis ini memerlukan verifikasi tujuan penerimaan sebelum pengiriman pertama dicatat.'
+    }
+    if (draftNeedsDestination.value) {
+        return 'Pilih tujuan penerimaan pada tab Pengiriman sebelum menerbitkan PO ke pemasok.'
+    }
     switch (po.value?.status) {
-        case 'draft': case 'approved': return 'Pastikan barang dan ketentuan sesuai, lalu terbitkan PO ke portal pemasok.'
+        case 'draft': case 'approved': return 'Pastikan barang, tujuan penerimaan, dan ketentuan sesuai, lalu terbitkan PO ke portal pemasok.'
         case 'issued': return 'PO sudah diterbitkan. Menunggu konfirmasi dari pemasok.'
-        case 'acknowledged': return 'Pemasok sudah mengonfirmasi pesanan. Pantau jadwal pengiriman.'
-        case 'partially_received': return 'Sebagian barang sudah diterima. Menunggu sisa pengiriman.'
+        case 'acknowledged': return 'Pemasok sudah mengonfirmasi pesanan. Pantau progres dan riwayat pengiriman pada tab Pengiriman.'
+        case 'partially_received': return 'Sebagian barang sudah diterima gudang. Pantau sisa pengiriman pada tab Pengiriman.'
         case 'completed': return 'Pesanan pembelian sudah selesai.'
         case 'cancelled': return 'Pesanan pembelian ini telah dibatalkan.'
         default: return 'Dokumen ini masih menggunakan proses lama. Periksa status pada Dokumen & proses.'
@@ -46,18 +163,123 @@ const nextAction = computed(() => {
 })
 
 let requestVersion = 0
+let shipmentRequestVersion = 0
+
+async function fetchShipments() {
+    if (!po.value?.id || !hasPostIssueStatus.value) return
+    const targetPoId = po.value.id
+    const version = ++shipmentRequestVersion
+    shipmentsLoading.value = true
+    shipmentsError.value = ''
+    try {
+        const result = await getPurchaseOrderShipments(targetPoId)
+        if (version !== shipmentRequestVersion || String(po.value?.id) !== String(targetPoId)) return
+        shipmentsData.value = result?.data || result || null
+        shipmentsLoaded.value = true
+    } catch (err) {
+        if (version !== shipmentRequestVersion || String(po.value?.id) !== String(targetPoId)) return
+        shipmentsLoaded.value = false
+        shipmentsError.value = err?.response?.data?.message || 'Gagal memuat riwayat pengiriman Purchase Order.'
+    } finally {
+        if (version === shipmentRequestVersion) {
+            shipmentsLoading.value = false
+        }
+    }
+}
+
 async function fetchDetail() {
     const version = ++requestVersion
     loading.value = true
     error.value = ''
     try {
         const result = await showPurchaseOrder(props.orderId)
-        if (version === requestVersion) po.value = result.data || result
+        if (version !== requestVersion) return
+        po.value = result.data || result
+        if (activeTab.value === 'delivery' && hasPostIssueStatus.value) {
+            fetchShipments()
+        }
     } catch (err) {
         if (version === requestVersion) error.value = err.response?.data?.message || 'Gagal memuat detail Purchase Order.'
-    } finally { if (version === requestVersion) loading.value = false }
+    } finally {
+        if (version === requestVersion) loading.value = false
+    }
 }
-watch(() => props.orderId, () => { po.value = null; activeTab.value = 'items'; editing.value = false; fetchDetail() }, { immediate: true })
+
+watch(
+    () => props.orderId,
+    () => {
+        shipmentRequestVersion++
+        po.value = null
+        shipmentsData.value = null
+        shipmentsLoading.value = false
+        shipmentsError.value = ''
+        shipmentsLoaded.value = false
+        destinationDialogOpen.value = false
+        issueDestinationError.value = props.initialIssueError || null
+        activeTab.value = normalizeTab(props.initialTab)
+        editing.value = false
+        fetchDetail()
+    },
+    { immediate: true }
+)
+
+watch(
+    () => props.initialTab,
+    (tab) => {
+        if (tab) activeTab.value = normalizeTab(tab)
+    }
+)
+
+watch(
+    () => props.initialIssueError,
+    (err) => {
+        if (err) {
+            issueDestinationError.value = err
+            activeTab.value = 'delivery'
+        }
+    }
+)
+
+watch(activeTab, (tab) => {
+    if (tab === 'delivery' && po.value?.id && hasPostIssueStatus.value && !shipmentsLoaded.value && !shipmentsLoading.value) {
+        fetchShipments()
+    }
+})
+
+function openDestinationDialog(mode) {
+    if (busy.value || loading.value) return
+    destinationDialogMode.value = mode
+    destinationDialogOpen.value = true
+}
+
+async function handleDestinationSaved({ mode, po: updatedPo }) {
+    issueDestinationError.value = null
+    if (updatedPo?.id) {
+        po.value = updatedPo
+    }
+    await fetchDetail()
+    if (hasPostIssueStatus.value) {
+        await fetchShipments()
+    }
+    emit('changed')
+    if (mode === 'verify') {
+        await showSuccess('Tujuan diverifikasi', 'Tujuan penerimaan PO historis berhasil diverifikasi dan dikunci.')
+    } else if (mode === 'redirect') {
+        await showSuccess('Tujuan dialihkan', 'Tujuan penerimaan PO berhasil dialihkan dan tercatat di audit log.')
+    } else {
+        await showSuccess('Tujuan disimpan', 'Tujuan penerimaan draft PO berhasil diperbarui.')
+    }
+}
+
+async function handleDestinationConflict({ message }) {
+    destinationDialogOpen.value = false
+    await fetchDetail()
+    if (hasPostIssueStatus.value) {
+        await fetchShipments()
+    }
+    emit('changed')
+    await showError('Kondisi PO berubah', message || 'Tujuan penerimaan PO telah berubah di server. Data terbaru telah dimuat ulang.')
+}
 
 async function openEdit() {
     editForm.value = Object.fromEntries(['po_date', 'expected_delivery_date', 'payment_terms', 'delivery_address', 'shipping_cost', 'notes'].map(key => [key, po.value[key] ?? (key === 'shipping_cost' ? 0 : '')]))
@@ -91,10 +313,24 @@ async function issue() {
     if (busy.value || loading.value) return
     busy.value = true
     try {
-        await issueOrder(po.value, async () => {
-            await fetchDetail()
-            emit('changed')
-        })
+        const ok = await issueOrder(
+            po.value,
+            async () => {
+                issueDestinationError.value = null
+                await fetchDetail()
+                emit('changed')
+            },
+            {
+                directRedirect: true,
+                onDestinationError: (parsed) => {
+                    issueDestinationError.value = parsed
+                    activeTab.value = 'delivery'
+                },
+            }
+        )
+        if (ok) {
+            issueDestinationError.value = null
+        }
     } catch (err) { showError(err.response?.data?.message || 'Gagal menerbitkan PO.') }
     finally { busy.value = false }
 }
@@ -159,7 +395,16 @@ async function cancel() {
             </section>
 
             <nav class="flex gap-5 overflow-x-auto border-b border-slate-200" aria-label="Bagian detail PO">
-                <button v-for="tab in tabs" :key="tab.id" type="button" class="po-tab inline-flex shrink-0 items-center gap-2 rounded-t-lg border-b-2 px-3 pb-3 pt-2 text-sm font-medium" :class="activeTab === tab.id ? 'border-[#014baa] bg-blue-50/70 text-[#014baa]' : 'border-transparent text-slate-500 hover:bg-slate-50 hover:text-slate-800'" :aria-current="activeTab === tab.id ? 'true' : undefined" @click="activeTab = tab.id"><component :is="tab.icon" class="size-4" aria-hidden="true" />{{ tab.label }}</button>
+                <button v-for="tab in tabs" :key="tab.id" type="button" class="po-tab inline-flex shrink-0 items-center gap-2 rounded-t-lg border-b-2 px-3 pb-3 pt-2 text-sm font-medium" :class="activeTab === tab.id ? 'border-[#014baa] bg-blue-50/70 text-[#014baa]' : 'border-transparent text-slate-500 hover:bg-slate-50 hover:text-slate-800'" :aria-current="activeTab === tab.id ? 'true' : undefined" @click="activeTab = tab.id">
+                    <component :is="tab.icon" class="size-4" aria-hidden="true" />
+                    <span>{{ tab.label }}</span>
+                    <span
+                        v-if="tab.id === 'delivery' && (draftNeedsDestination || po.needs_destination_verification || issueDestinationError?.isDestinationError)"
+                        class="size-2 rounded-full"
+                        :class="issueDestinationError?.isDestinationError ? 'bg-rose-500' : 'bg-amber-500'"
+                        aria-hidden="true"
+                    />
+                </button>
             </nav>
 
             <section v-if="activeTab === 'items'" class="space-y-5" aria-label="Barang dan biaya pesanan">
@@ -167,9 +412,31 @@ async function cancel() {
                 <div class="hidden sm:block"><BaseTable :columns="columns" min-width="680px" label="Barang dalam Purchase Order">
                     <template v-for="item in po.items" :key="item.id">
                     <tr class="po-item-row">
-                        <td><p class="font-medium text-slate-900">{{ item.item_name }}</p><p v-if="item.item?.code" class="mt-1 text-xs text-slate-400">{{ item.item.code }}</p>
+                        <td>
+                            <p class="font-medium text-slate-900">{{ item.item_name }}</p>
+                            <div class="mt-1 flex flex-wrap items-center gap-2">
+                                <span v-if="item.item?.code" class="text-xs text-slate-400">{{ item.item.code }}</span>
+                                <span
+                                    v-if="item.fulfillment_type === 'goods'"
+                                    class="inline-flex rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-[#014BAA]"
+                                >
+                                    {{ item.fulfillment_type_label || FULFILLMENT_TYPE_LABELS.goods }}
+                                </span>
+                                <span
+                                    v-else-if="item.fulfillment_type === 'service'"
+                                    class="inline-flex rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600"
+                                >
+                                    {{ item.fulfillment_type_label || FULFILLMENT_TYPE_LABELS.service }}
+                                </span>
+                                <span
+                                    v-else-if="item.fulfillment_type === null"
+                                    class="inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800"
+                                >
+                                    Perlu klasifikasi
+                                </span>
+                            </div>
                         </td>
-                        <td class="text-right whitespace-nowrap tabular-nums">{{ Number(item.quantity).toLocaleString('id-ID') }} {{ item.unit?.name || 'Unit' }}</td>
+                        <td class="text-right whitespace-nowrap tabular-nums">{{ formatStockQuantity(item.ordered_quantity_decimal || item.quantity, item.unit?.code || item.unit?.name || 'Unit') }}</td>
                         <td class="text-right whitespace-nowrap tabular-nums">{{ money(item.unit_price) }}</td>
                         <td class="text-right whitespace-nowrap font-medium tabular-nums text-slate-900">{{ money(item.subtotal) }}</td>
                     </tr>
@@ -179,9 +446,29 @@ async function cancel() {
                 </BaseTable></div>
                 <div class="space-y-4 sm:hidden">
                     <article v-for="item in po.items" :key="item.id" class="rounded-xl border border-slate-200 p-4">
-                        <h5 class="font-medium text-slate-900">{{ item.item_name }}</h5>
+                        <div class="flex items-start justify-between gap-2">
+                            <h5 class="font-medium text-slate-900">{{ item.item_name }}</h5>
+                            <span
+                                v-if="item.fulfillment_type === 'goods'"
+                                class="shrink-0 rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-[#014BAA]"
+                            >
+                                {{ item.fulfillment_type_label || FULFILLMENT_TYPE_LABELS.goods }}
+                            </span>
+                            <span
+                                v-else-if="item.fulfillment_type === 'service'"
+                                class="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600"
+                            >
+                                {{ item.fulfillment_type_label || FULFILLMENT_TYPE_LABELS.service }}
+                            </span>
+                            <span
+                                v-else-if="item.fulfillment_type === null"
+                                class="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800"
+                            >
+                                Perlu klasifikasi
+                            </span>
+                        </div>
                         <p v-if="item.item?.code" class="mt-1 text-xs text-slate-400">{{ item.item.code }}</p>
-                        <dl class="my-4 grid grid-cols-2 gap-4"><div><dt>Jumlah</dt><dd>{{ Number(item.quantity).toLocaleString('id-ID') }} {{ item.unit?.name || 'Unit' }}</dd></div><div><dt>Harga satuan</dt><dd>{{ money(item.unit_price) }}</dd></div><div class="col-span-2"><dt>Subtotal</dt><dd>{{ money(item.subtotal) }}</dd></div></dl>
+                        <dl class="my-4 grid grid-cols-2 gap-4"><div><dt>Jumlah</dt><dd>{{ formatStockQuantity(item.ordered_quantity_decimal || item.quantity, item.unit?.code || item.unit?.name || 'Unit') }}</dd></div><div><dt>Harga satuan</dt><dd>{{ money(item.unit_price) }}</dd></div><div class="col-span-2"><dt>Subtotal</dt><dd>{{ money(item.subtotal) }}</dd></div></dl>
                         <PurchaseOrderItemDetails :item="item" />
                     </article>
                     <p v-if="!po.items?.length" class="py-6 text-center text-sm text-slate-500">Belum ada barang dalam pesanan ini.</p>
@@ -196,14 +483,171 @@ async function cancel() {
             </section>
 
             <section v-else-if="activeTab === 'delivery'" class="space-y-6" aria-label="Pengiriman dan ketentuan">
-                <h4 class="text-base font-semibold text-slate-900">Pengiriman & pembayaran</h4>
-                <dl class="po-info-grid grid grid-cols-1 gap-5 rounded-xl border border-slate-200/80 bg-white p-5 sm:grid-cols-2">
-                    <div><dt><Truck class="size-4" aria-hidden="true" />Target pengiriman</dt><dd>{{ formatDate(po.expected_delivery_date) }}</dd></div>
-                    <div><dt><Wallet class="size-4" aria-hidden="true" />Syarat pembayaran</dt><dd>{{ po.payment_terms || 'Belum dicantumkan' }}</dd></div>
-                    <div class="sm:col-span-2 sm:border-t sm:border-slate-100 sm:pt-4"><dt><MapPin class="size-4" aria-hidden="true" />Alamat tujuan</dt><dd class="whitespace-pre-line">{{ po.delivery_address || 'Belum dicantumkan' }}</dd></div>
-                    <div class="sm:col-span-2 sm:border-t sm:border-slate-100 sm:pt-4"><dt><MessageSquareText class="size-4" aria-hidden="true" />Catatan pesanan</dt><dd class="whitespace-pre-line">{{ po.notes || 'Tidak ada catatan tambahan.' }}</dd></div>
-                </dl>
-                <div class="rounded-xl border border-slate-200/80 bg-slate-50/70 p-5"><h5 class="flex items-center gap-2 font-medium text-slate-900"><BadgeCheck class="size-4 text-blue-700" aria-hidden="true" />Konfirmasi pemasok</h5><p class="mt-2 text-sm text-slate-600">{{ po.acknowledged_at ? `${po.acknowledged_by_name || 'Pemasok'} · ${formatDateTime(po.acknowledged_at)}` : 'Belum ada konfirmasi dari pemasok.' }}</p><p v-if="po.vendor_notes" class="mt-3 whitespace-pre-line text-sm text-slate-600">{{ po.vendor_notes }}</p></div>
+                <!-- Issue 422 Validation Banner -->
+                <div
+                    v-if="issueDestinationError?.isDestinationError"
+                    role="alert"
+                    class="flex flex-col justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900 sm:flex-row sm:items-center"
+                >
+                    <div class="flex items-start gap-2.5 min-w-0">
+                        <AlertCircle class="mt-0.5 size-4 shrink-0 text-rose-600" aria-hidden="true" />
+                        <div class="min-w-0 space-y-1">
+                            <p class="font-semibold">PO belum dapat diterbitkan — tujuan penerimaan perlu diperbaiki</p>
+                            <p class="text-xs leading-relaxed text-rose-800">{{ issueDestinationError.summaryMessage }}</p>
+                        </div>
+                    </div>
+                    <BaseButton
+                        v-if="canEdit"
+                        size="sm"
+                        class="shrink-0"
+                        @click="openDestinationDialog('draft')"
+                    >
+                        Perbaiki tujuan
+                    </BaseButton>
+                </div>
+
+                <!-- Physical Receiving Destination Card (Separated from Commercial Delivery Address) -->
+                <article
+                    aria-label="Tujuan penerimaan fisik gudang"
+                    class="rounded-xl border p-5 space-y-4"
+                    :class="po.needs_destination_verification || draftNeedsDestination
+                        ? 'border-amber-200 bg-amber-50/60'
+                        : pureService
+                            ? 'border-slate-200 bg-slate-50/70'
+                            : 'border-blue-200/80 bg-blue-50/40'"
+                >
+                    <div class="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+                        <div class="flex items-start gap-3 min-w-0">
+                            <span
+                                class="flex size-10 shrink-0 items-center justify-center rounded-xl border"
+                                :class="po.needs_destination_verification || draftNeedsDestination
+                                    ? 'border-amber-200 bg-white text-amber-700'
+                                    : pureService
+                                        ? 'border-slate-200 bg-white text-slate-600'
+                                        : 'border-blue-200 bg-white text-[#014BAA]'"
+                            >
+                                <AlertTriangle v-if="po.needs_destination_verification || draftNeedsDestination" class="size-5" aria-hidden="true" />
+                                <Warehouse v-else class="size-5" aria-hidden="true" />
+                            </span>
+                            <div class="min-w-0">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <h4 class="text-sm font-bold text-slate-900">Tujuan penerimaan gudang</h4>
+                                    <span
+                                        v-if="pureService"
+                                        class="inline-flex rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-slate-700"
+                                    >
+                                        PO jasa murni
+                                    </span>
+                                    <span
+                                        v-else-if="po.needs_destination_verification"
+                                        class="inline-flex rounded-full border border-amber-300 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-amber-800"
+                                    >
+                                        Perlu verifikasi historis
+                                    </span>
+                                    <span
+                                        v-else-if="activeDestination"
+                                        class="inline-flex rounded-full border border-blue-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-[#014BAA]"
+                                    >
+                                        {{ destinationBadgeText }}
+                                    </span>
+                                </div>
+
+                                <p v-if="pureService" class="mt-1.5 text-sm text-slate-600">
+                                    Seluruh baris PO bertipe Jasa. PO dapat diterbitkan tanpa tujuan lokasi gudang.
+                                </p>
+                                <p v-else-if="po.needs_destination_verification" class="mt-1.5 text-sm text-amber-900">
+                                    PO historis ini belum memiliki tujuan penerimaan fisik terverifikasi{{ poHasUnclassified ? ' dan masih memiliki baris yang perlu dikonfirmasi klasifikasinya' : '' }}.
+                                </p>
+                                <p v-else-if="activeDestination" class="mt-1.5 text-sm font-semibold text-slate-900 break-words">
+                                    {{ formatDestinationLabel(activeDestination) }}
+                                </p>
+                                <p v-else class="mt-1.5 text-sm text-amber-900">
+                                    Belum ada gudang dan lokasi Penerimaan terpilih. Lengkapi tujuan sebelum menerbitkan PO.
+                                </p>
+
+                                <p
+                                    v-if="po.receiving_destination_verified_at"
+                                    class="mt-1 text-xs text-slate-500"
+                                >
+                                    Diverifikasi {{ formatDateTime(po.receiving_destination_verified_at) }}<template v-if="po.receiving_destination_verified_by_user?.name"> oleh {{ po.receiving_destination_verified_by_user.name }}</template>
+                                </p>
+                                <p
+                                    v-if="po.needs_destination_verification && !canVerifyHistorical"
+                                    class="mt-1.5 text-xs text-amber-800"
+                                >
+                                    Memerlukan izin <code class="rounded bg-amber-100 px-1 py-0.5 font-mono text-[11px]">purchase-orders.destination.verify</code> untuk memverifikasi tujuan PO historis.
+                                </p>
+                                <p
+                                    v-if="redirectWaitingForHistory && shipmentsError"
+                                    class="mt-1.5 text-xs text-slate-600"
+                                >
+                                    Aksi pengalihan tujuan tersedia setelah riwayat pengiriman berhasil dimuat.
+                                </p>
+                            </div>
+                        </div>
+
+                        <!-- Contextual Destination Actions -->
+                        <div class="flex shrink-0 flex-wrap gap-2">
+                            <BaseButton
+                                v-if="canEdit && (!pureService || editableDraftClassifications.length)"
+                                :variant="draftNeedsDestination ? 'primary' : 'secondary'"
+                                size="sm"
+                                :disabled="busy || loading"
+                                @click="openDestinationDialog('draft')"
+                            >
+                                <MapPin class="size-4" aria-hidden="true" />
+                                {{ pureService
+                                    ? 'Ubah klasifikasi'
+                                    : activeDestination
+                                        ? 'Ubah tujuan'
+                                        : 'Pilih tujuan penerimaan' }}
+                            </BaseButton>
+
+                            <BaseButton
+                                v-if="canVerifyHistorical"
+                                size="sm"
+                                :disabled="busy || loading"
+                                @click="openDestinationDialog('verify')"
+                            >
+                                <ShieldCheck class="size-4" aria-hidden="true" />
+                                Verifikasi tujuan
+                            </BaseButton>
+
+                            <BaseButton
+                                v-if="canRedirect"
+                                variant="secondary"
+                                size="sm"
+                                :disabled="busy || loading"
+                                @click="openDestinationDialog('redirect')"
+                            >
+                                <ArrowLeftRight class="size-4" aria-hidden="true" />
+                                Alihkan tujuan
+                            </BaseButton>
+                        </div>
+                    </div>
+                </article>
+
+                <!-- Shipping Progress & Supplier Shipment History -->
+                <PurchaseOrderShipmentHistory
+                    :po="po"
+                    :history-data="shipmentsData"
+                    :loading="shipmentsLoading"
+                    :error="shipmentsError"
+                    :loaded="shipmentsLoaded"
+                    @reload="fetchShipments"
+                />
+
+                <!-- Commercial Delivery Terms & Vendor Acknowledgement -->
+                <div class="space-y-4 border-t border-slate-200 pt-5">
+                    <h4 class="text-base font-semibold text-slate-900">Pengiriman & pembayaran (komersial)</h4>
+                    <dl class="po-info-grid grid grid-cols-1 gap-5 rounded-xl border border-slate-200/80 bg-white p-5 sm:grid-cols-2">
+                        <div><dt><Truck class="size-4" aria-hidden="true" />Target pengiriman</dt><dd>{{ formatDate(po.expected_delivery_date) }}</dd></div>
+                        <div><dt><Wallet class="size-4" aria-hidden="true" />Syarat pembayaran</dt><dd>{{ po.payment_terms || 'Belum dicantumkan' }}</dd></div>
+                        <div class="sm:col-span-2 sm:border-t sm:border-slate-100 sm:pt-4"><dt><MapPin class="size-4" aria-hidden="true" />Alamat tujuan (komersial)</dt><dd class="whitespace-pre-line">{{ po.delivery_address || 'Belum dicantumkan' }}</dd></div>
+                        <div class="sm:col-span-2 sm:border-t sm:border-slate-100 sm:pt-4"><dt><MessageSquareText class="size-4" aria-hidden="true" />Catatan pesanan</dt><dd class="whitespace-pre-line">{{ po.notes || 'Tidak ada catatan tambahan.' }}</dd></div>
+                    </dl>
+                    <div class="rounded-xl border border-slate-200/80 bg-slate-50/70 p-5"><h5 class="flex items-center gap-2 font-medium text-slate-900"><BadgeCheck class="size-4 text-blue-700" aria-hidden="true" />Konfirmasi pemasok</h5><p class="mt-2 text-sm text-slate-600">{{ po.acknowledged_at ? `${po.acknowledged_by_name || 'Pemasok'} · ${formatDateTime(po.acknowledged_at)}` : 'Belum ada konfirmasi dari pemasok.' }}</p><p v-if="po.vendor_notes" class="mt-3 whitespace-pre-line text-sm text-slate-600">{{ po.vendor_notes }}</p></div>
+                </div>
             </section>
 
             <section v-else class="space-y-6" aria-label="Dokumen dan proses pesanan">
@@ -228,6 +672,16 @@ async function cancel() {
                 />
                 <div v-if="canCancel" class="flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 pt-5"><p class="text-sm text-slate-500">Batalkan jika pesanan tidak dilanjutkan. Alasan wajib diisi.</p><button type="button" class="inline-flex items-center gap-2 rounded-xl border border-rose-200 px-4 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-40" :disabled="busy || loading || editing" @click="cancel"><Ban class="size-4" />Batalkan PO</button></div>
             </section>
+
+            <!-- Receiving Destination Dialog (Draft / Verify Historical / Redirect) -->
+            <PurchaseOrderReceivingDestinationDialog
+                v-model:open="destinationDialogOpen"
+                :mode="destinationDialogMode"
+                :po="po"
+                :initial-field-errors="issueDestinationError?.fieldErrors || {}"
+                @saved="handleDestinationSaved"
+                @conflict="handleDestinationConflict"
+            />
         </template>
     </div>
 </template>

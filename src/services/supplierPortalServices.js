@@ -107,3 +107,42 @@ export const acknowledgeSupplierPortalPurchaseOrder = async (id, data = {}) => {
     const response = await api.post(`/api/v1/supplier-portal/purchase-orders/${id}/acknowledge`, data)
     return response.data
 }
+
+/**
+ * Mengambil ringkasan progres dan riwayat pengiriman untuk PO milik rekanan.
+ *
+ * @param {number|string} id
+ * @returns {Promise<object>}
+ */
+export const getSupplierPortalPurchaseOrderShipments = async (id) => {
+    const response = await api.get(`/api/v1/supplier-portal/purchase-orders/${id}/shipments`)
+    return response.data
+}
+
+/**
+ * Mencatat pengiriman penuh atau parsial (beserta rincian lot opsional & Nomor BC referensi) untuk PO milik rekanan.
+ *
+ * @param {number|string} id
+ * @param {object} data
+ * @returns {Promise<{ data: object, status: number }>}
+ */
+export const createSupplierPortalPurchaseOrderShipment = async (id, data) => {
+    const response = await api.post(`/api/v1/supplier-portal/purchase-orders/${id}/shipments`, data)
+    return {
+        ...response.data,
+        _httpStatus: response.status,
+    }
+}
+
+/**
+ * Membatalkan catatan pengiriman aktif milik rekanan dengan alasan wajib.
+ *
+ * @param {number|string} id
+ * @param {number|string} shipmentId
+ * @param {string} reason
+ * @returns {Promise<object>}
+ */
+export const cancelSupplierPortalPurchaseOrderShipment = async (id, shipmentId, reason) => {
+    const response = await api.post(`/api/v1/supplier-portal/purchase-orders/${id}/shipments/${shipmentId}/cancel`, { reason })
+    return response.data
+}

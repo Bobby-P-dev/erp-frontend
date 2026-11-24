@@ -29,7 +29,21 @@ const route = useRoute()
 const purchaseOrders = ref([])
 const isLoading = ref(false)
 const previewId = ref(null)
+const previewTab = ref('items')
+const previewIssueError = ref(null)
 const { busy: issuing, activeId: issuingPoId, issue } = usePurchaseOrderActions()
+
+const openPreview = (id, tab = 'items', issueError = null) => {
+    previewTab.value = tab
+    previewIssueError.value = issueError
+    previewId.value = id
+}
+
+const closePreview = () => {
+    previewId.value = null
+    previewTab.value = 'items'
+    previewIssueError.value = null
+}
 const loadError = ref('')
 let requestVersion = 0
 const searchQuery = ref('')
@@ -146,7 +160,7 @@ onMounted(() => {
                 <tr v-else-if="!purchaseOrders.length"><td colspan="6" class="py-16! text-center"><FileText class="mx-auto mb-3 size-8 text-slate-300" /><p class="font-medium text-slate-800">{{ searchQuery || selectedStatus || rfqFilter ? 'Tidak ada PO yang cocok' : 'Belum ada Purchase Order' }}</p><p class="mt-2 text-sm text-slate-500">{{ searchQuery || selectedStatus || rfqFilter ? 'Coba kata kunci atau status lainnya.' : 'Buat PO dari tender yang sudah ditetapkan pemenangnya.' }}</p></td></tr>
                 <template v-else>
                     <tr v-for="item in purchaseOrders" :key="item.id">
-                        <td><TableDocumentCell :number="item.po_number" :description="formatDate(item.po_date)" @open="previewId = item.id" /></td>
+                        <td><TableDocumentCell :number="item.po_number" :description="formatDate(item.po_date)" @open="openPreview(item.id)" /></td>
                         <td><p class="font-medium text-slate-800">{{ item.supplier?.name || `Pemasok #${item.supplier_id}` }}</p><p v-if="item.supplier?.supplier_code" class="mt-1 text-xs text-slate-400">{{ item.supplier.supplier_code }}</p></td>
                         <td class="text-slate-600 whitespace-nowrap">{{ formatDate(item.expected_delivery_date) }}</td>
                         <td class="text-right font-medium tabular-nums text-slate-900 whitespace-nowrap">{{ formatCurrency(item.total_amount, item.currency) }}</td>
@@ -154,14 +168,21 @@ onMounted(() => {
                         <td><div class="flex items-center justify-end gap-2 whitespace-nowrap">
                             <BaseButton v-if="canIssuePurchaseOrder(item)" size="sm" :disabled="issuing || isLoading"
                                 :aria-label="`Terbitkan PO ${item.po_number}`"
-                                @click="issue(item, () => fetchPurchaseOrders(searchQuery, pagination.current_page))"><Loader2 v-if="issuing && issuingPoId === item.id" class="size-4 animate-spin" /><Send v-else class="size-4" />{{ issuing && issuingPoId === item.id ? 'Menerbitkan…' : 'Terbitkan PO' }}</BaseButton>
-                            <button type="button" :aria-label="`Lihat detail ${item.po_number}`" class="inline-flex rounded-lg p-2 text-slate-400 hover:bg-blue-50 hover:text-[#014baa]" @click="previewId = item.id"><Eye class="size-4" /></button>
+                                @click="issue(item, () => fetchPurchaseOrders(searchQuery, pagination.current_page), { onDestinationError: (parsed) => openPreview(item.id, 'delivery', parsed) })"><Loader2 v-if="issuing && issuingPoId === item.id" class="size-4 animate-spin" /><Send v-else class="size-4" />{{ issuing && issuingPoId === item.id ? 'Menerbitkan…' : 'Terbitkan PO' }}</BaseButton>
+                            <button type="button" :aria-label="`Lihat detail ${item.po_number}`" class="inline-flex rounded-lg p-2 text-slate-400 hover:bg-blue-50 hover:text-[#014baa]" @click="openPreview(item.id)"><Eye class="size-4" /></button>
                         </div></td>
                     </tr>
                 </template>
             </BaseTable>
             <Pagination v-if="!isLoading && !loadError && pagination.total" :pagination="pagination" @change-page="page => fetchPurchaseOrders(searchQuery, page)" />
         </section>
-        <PurchaseOrderDetailModal v-if="previewId" :order-id="previewId" @close="previewId = null" @changed="fetchPurchaseOrders(searchQuery, pagination.current_page)" />
+        <PurchaseOrderDetailModal
+            v-if="previewId"
+            :order-id="previewId"
+            :initial-tab="previewTab"
+            :initial-issue-error="previewIssueError"
+            @close="closePreview"
+            @changed="fetchPurchaseOrders(searchQuery, pagination.current_page)"
+        />
     </div>
 </template>

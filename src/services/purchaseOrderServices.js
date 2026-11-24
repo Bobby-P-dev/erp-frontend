@@ -96,3 +96,38 @@ export const cancelPurchaseOrder = async (id, reason = '') => {
     const response = await api.post(`/api/v1/purchase-orders/${id}/cancel`, { reason })
     return response.data
 }
+
+/**
+ * Memverifikasi tujuan penerimaan (dan klasifikasi baris historis) untuk PO historis.
+ *
+ * @param {number|string} id
+ * @param {object} data ({ receiving_warehouse_id, receiving_location_id, item_classifications?, notes? })
+ * @returns {Promise<object>}
+ */
+export const verifyPurchaseOrderDestination = async (id, data) => {
+    const response = await api.put(`/api/v1/purchase-orders/${id}/receiving-destination`, data)
+    return response.data
+}
+
+/**
+ * Mengalihkan tujuan penerimaan PO yang sudah diterbitkan sebelum ada catatan pengiriman.
+ *
+ * @param {number|string} id
+ * @param {object} data ({ receiving_warehouse_id, receiving_location_id, reason })
+ * @returns {Promise<object>}
+ */
+export const redirectPurchaseOrderDestination = async (id, data) => {
+    const response = await api.post(`/api/v1/purchase-orders/${id}/receiving-destination/redirect`, data)
+    return response.data
+}
+
+/**
+ * Mengambil ringkasan progres dan riwayat pengiriman untuk Purchase Order (internal Purchasing).
+ *
+ * @param {number|string} id
+ * @returns {Promise<object>}
+ */
+export const getPurchaseOrderShipments = async (id) => {
+    const response = await api.get(`/api/v1/purchase-orders/${id}/shipments`)
+    return response.data
+}

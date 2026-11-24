@@ -1,5 +1,11 @@
 # Dokumentasi Pengembangan ERP Frontend
 
+- [Inventory Sprint 3 — Perbaikan Hasil Review (Portal Supplier & Cross-Repo)](/var/www/erp-backend/docs/changes/2026-11-24-inventory-sprint-3-review-fixes.md). Penguatan snapshot `sessionStorage` sebelum `POST` (0 `POST` bila storage gagal), kunci pemulihan tanpa tombol UUID baru, rekonsiliasi riwayat berbasis UUID & payload, guard respons lama saat pindah PO/akun, serta perbaikan `watch` tuple Vue 3. 321 tes frontend, build Vite, dan smoke browser Purchasing & Supplier lulus. Menunggu checkpoint sebelum Sprint 4.
+
+- [Portal Supplier — Inventory Sprint 3 Fase 5: Akses Supplier Nonaktif & Pencatatan Pengiriman PO](changes/2026-11-24-inventory-sprint-3-phase-5-supplier-portal.md). Perbaikan stale relation `EnsureUserIsSupplier` (`403` supplier nonaktif), integrasi tujuan gudang, form 3 tahap catat pengiriman (surat jalan, lot terstruktur, nomor BC referensi), retry idempoten lintas refresh tab, riwayat & pembatalan kiriman di `/portal/supplier/purchase-orders/:id`. 15 tes backend + Pint, 320 tes frontend, build Vite, dan smoke browser desktop/HP lulus. Menunggu checkpoint Fase 5.
+
+- [Purchasing — Inventory Sprint 3 Fase 4: Tujuan Penerimaan PO & Riwayat Pengiriman](changes/2026-11-24-inventory-sprint-3-phase-4-purchasing-frontend.md). Pemilih gudang & lokasi Penerimaan searchable pada tab Pengiriman PO, penanganan `422` terbit & `403` lookup, verifikasi PO historis, pengalihan tujuan teraudit, serta progres per material dan riwayat kiriman multi-lot + Nomor BC referensi. 302 tes, build Vite, dan 3 smoke test browser desktop/ponsel lulus. Menunggu checkpoint Fase 4.
+
 - [Inventory - Workspace Stok Gudang (Sprint 2 Fase 6)](changes/2026-11-20-inventory-sprint-2-phase-6-stock-workspace.md). Workspace `/inventory/stock`, saldo awal, transfer internal, pembalikan mutasi, dan panduan empty-state. 287 tes, build Vite, dan smoke browser Desktop (`1440px`) serta Mobile (`390px`) pada MySQL terisolasi lulus. Menunggu UAT manual & checkpoint.
 
 - [Inventory - Menu Warehouses & Locations](changes/2026-11-19-inventory-sprint-1-phase-4-warehouse-admin.md). Integrasi data master dan penerimaan default. Build, 282 tes, dan uji browser lulus.
