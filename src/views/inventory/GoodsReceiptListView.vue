@@ -16,6 +16,7 @@ import { useFormatter } from '../../composables/useFormatter.js'
 import { useAuthStore } from '../../stores/auth.js'
 import { getGoodsReceipts } from '../../services/inventoryServices.js'
 import { canAccessStockWorkspace } from '../../services/stockInventoryServices.js'
+import { canReadCustomsQueue } from '../../services/poGoodsReceiptServices.js'
 import {
     Boxes,
     Package,
@@ -29,12 +30,14 @@ import {
     XCircle,
     Clock,
     Check,
-    Warehouse
+    Warehouse,
+    FileCheck2
 } from '@lucide/vue'
 
 const router = useRouter()
 const authStore = useAuthStore()
 const canViewStockWorkspace = computed(() => canAccessStockWorkspace(authStore))
+const canViewCustomsQueue = computed(() => canReadCustomsQueue(authStore))
 const { formatDate, formatDateTime } = useFormatter()
 
 // 1. Data Table Composable
@@ -149,6 +152,15 @@ const getItemSummary = (item) => {
                 >
                     <Warehouse class="w-4 h-4 text-blue-600" />
                     <span>Stok Gudang</span>
+                </RouterLink>
+
+                <RouterLink
+                    v-if="canViewCustomsQueue"
+                    :to="{ name: 'user.inventory.exim.customs-queue' }"
+                    class="px-3.5 py-2.5 text-xs font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-xl shadow-2xs transition-colors inline-flex items-center gap-2"
+                >
+                    <FileCheck2 class="w-4 h-4 text-amber-700" />
+                    <span>Antrean BC Exim</span>
                 </RouterLink>
 
                 <button

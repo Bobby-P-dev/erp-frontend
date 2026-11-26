@@ -171,6 +171,18 @@ const ROUTE_BREADCRUMBS = {
         { label: 'Stok Gudang', to: { name: 'user.inventory.stock', query: { tab: 'balances' } } },
         { label: 'Transfer Stok Dalam Gudang' }
     ],
+    'user.inventory.po-goods-receipts.record': [
+        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Catat Penerimaan Barang PO' }
+    ],
+    'user.inventory.po-goods-receipts.detail': [
+        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Detail Goods Receipt PO' }
+    ],
+    'user.inventory.exim.customs-queue': [
+        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Antrean BC Exim' }
+    ],
 
     // Admin Master Data - Core
     'admin.dashboard': [],

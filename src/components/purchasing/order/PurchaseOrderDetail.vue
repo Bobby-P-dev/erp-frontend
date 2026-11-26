@@ -30,6 +30,10 @@ import {
     cancelPurchaseOrder,
     getPurchaseOrderShipments,
 } from '../../../services/purchaseOrderServices.js'
+import {
+    canReadPoReceiptSummary,
+    getPoShipmentReceiptSummary,
+} from '../../../services/poGoodsReceiptServices.js'
 import { usePurchaseOrderActions } from '../../../composables/purchasing/usePurchaseOrderActions.js'
 import { useAuthStore } from '../../../stores/auth.js'
 import { showSuccess, showError, showPrompt } from '../../../utils/swal.js'
@@ -90,6 +94,8 @@ const shipmentsData = ref(null)
 const shipmentsLoading = ref(false)
 const shipmentsError = ref('')
 const shipmentsLoaded = ref(false)
+const receiptSummaries = ref({})
+const receiptSummariesLoading = ref(false)
 
 const legacy = computed(() => ['pending_approval', 'revision_requested', 'rejected'].includes(po.value?.status))
 const canEdit = computed(() => ['draft', 'revision_requested'].includes(po.value?.status))
@@ -164,6 +170,39 @@ const nextAction = computed(() => {
 
 let requestVersion = 0
 let shipmentRequestVersion = 0
+let receiptSummaryRequestVersion = 0
+
+async function fetchReceiptSummaries(targetPo, shipmentsList) {
+    const version = ++receiptSummaryRequestVersion
+    receiptSummaries.value = {}
+    if (!targetPo?.company_id || !canReadPoReceiptSummary(authStore)) return
+    const list = Array.isArray(shipmentsList) ? shipmentsList : []
+    if (!list.length) return
+
+    receiptSummariesLoading.value = true
+    try {
+        const entries = await Promise.all(
+            list.map(async (shipment) => {
+                try {
+                    const data = await getPoShipmentReceiptSummary(targetPo.company_id, shipment.id)
+                    return [shipment.id, data]
+                } catch {
+                    return [shipment.id, null]
+                }
+            })
+        )
+        if (version !== receiptSummaryRequestVersion || String(po.value?.id) !== String(targetPo.id)) return
+        const nextMap = {}
+        entries.forEach(([id, data]) => {
+            if (data) nextMap[id] = data
+        })
+        receiptSummaries.value = nextMap
+    } finally {
+        if (version === receiptSummaryRequestVersion) {
+            receiptSummariesLoading.value = false
+        }
+    }
+}
 
 async function fetchShipments() {
     if (!po.value?.id || !hasPostIssueStatus.value) return
@@ -176,6 +215,7 @@ async function fetchShipments() {
         if (version !== shipmentRequestVersion || String(po.value?.id) !== String(targetPoId)) return
         shipmentsData.value = result?.data || result || null
         shipmentsLoaded.value = true
+        fetchReceiptSummaries(po.value, shipmentsData.value?.shipments || [])
     } catch (err) {
         if (version !== shipmentRequestVersion || String(po.value?.id) !== String(targetPoId)) return
         shipmentsLoaded.value = false
@@ -209,8 +249,11 @@ watch(
     () => props.orderId,
     () => {
         shipmentRequestVersion++
+        receiptSummaryRequestVersion++
         po.value = null
         shipmentsData.value = null
+        receiptSummaries.value = {}
+        receiptSummariesLoading.value = false
         shipmentsLoading.value = false
         shipmentsError.value = ''
         shipmentsLoaded.value = false
@@ -631,6 +674,8 @@ async function cancel() {
                 <PurchaseOrderShipmentHistory
                     :po="po"
                     :history-data="shipmentsData"
+                    :receipt-summaries="receiptSummaries"
+                    :receipt-summaries-loading="receiptSummariesLoading"
                     :loading="shipmentsLoading"
                     :error="shipmentsError"
                     :loaded="shipmentsLoaded"

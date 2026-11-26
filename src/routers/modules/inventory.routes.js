@@ -4,6 +4,11 @@ import {
     canAccessStockWorkspace,
     hasStockPermission,
 } from '../../services/stockInventoryServices.js'
+import {
+    canCreatePoGoodsReceipt,
+    canReadPoGoodsReceipt,
+    canReadCustomsQueue,
+} from '../../services/poGoodsReceiptServices.js'
 
 const requireStockAccess = (extraPermissions = []) => () => {
     const auth = useAuthStore()
@@ -12,6 +17,13 @@ const requireStockAccess = (extraPermissions = []) => () => {
     }
     if (extraPermissions.some((permission) => !hasStockPermission(auth, permission))) {
         return { name: 'user.inventory.stock' }
+    }
+}
+
+const requirePoGrGuard = (checker) => () => {
+    const auth = useAuthStore()
+    if (!checker(auth)) {
+        return { name: 'user.dashboard' }
     }
 }
 
@@ -71,6 +83,27 @@ export const inventoryRoutes = [
                 component: () => import('../../views/inventory/StockTransferFormView.vue'),
                 meta: { requiresAuth: true, title: 'Transfer Stok Dalam Gudang' },
                 beforeEnter: requireStockAccess([STOCK_PERMISSIONS.transferPost]),
+            },
+            {
+                path: 'companies/:companyId/shipments/:shipmentId/record-receipt',
+                name: 'user.inventory.po-goods-receipts.record',
+                component: () => import('../../views/inventory/PoGoodsReceiptCreateView.vue'),
+                meta: { requiresAuth: true, title: 'Catat Penerimaan Barang PO' },
+                beforeEnter: requirePoGrGuard(canCreatePoGoodsReceipt),
+            },
+            {
+                path: 'companies/:companyId/goods-receipts/:receiptId',
+                name: 'user.inventory.po-goods-receipts.detail',
+                component: () => import('../../views/inventory/PoGoodsReceiptDetailView.vue'),
+                meta: { requiresAuth: true, title: 'Detail Goods Receipt PO' },
+                beforeEnter: requirePoGrGuard(canReadPoGoodsReceipt),
+            },
+            {
+                path: 'exim/customs-queue',
+                name: 'user.inventory.exim.customs-queue',
+                component: () => import('../../views/inventory/EximCustomsQueueView.vue'),
+                meta: { requiresAuth: true, title: 'Antrean & Penetapan Nomor BC Exim' },
+                beforeEnter: requirePoGrGuard(canReadCustomsQueue),
             },
         ],
     },

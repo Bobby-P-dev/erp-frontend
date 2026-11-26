@@ -14,6 +14,8 @@ export const SOURCE_TYPE_LABELS = {
     stock_opening_balance: 'Saldo Awal',
     stock_transfer: 'Transfer Stok',
     stock_reversal: 'Pembalikan Stok',
+    po_goods_receipt: 'Penerimaan PO',
+    po_goods_receipt_stock_release: 'Pelepasan Stok PO',
 }
 
 /**
