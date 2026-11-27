@@ -1,6 +1,9 @@
 import api from './api.js'
 import { isActiveInternalEmployee } from '../utils/purchaseOrderDestination.js'
-import { extractCustomsModalDetailFromReceipt } from '../utils/poGoodsReceipt.js'
+import {
+    extractCustomsModalDetailFromReceipt,
+    extractDetailFromReceipt,
+} from '../utils/poGoodsReceipt.js'
 
 export const PO_GR_PERMISSIONS = {
     read: 'goods-receipts.read',
@@ -8,6 +11,9 @@ export const PO_GR_PERMISSIONS = {
     reverse: 'goods-receipts.reverse',
     release: 'goods-receipts.release',
     customsAssign: 'goods-receipts.customs.assign',
+    qcRead: 'goods-receipts.qc.read',
+    qcStage: 'goods-receipts.qc.stage',
+    qcInspect: 'goods-receipts.qc.inspect',
     stockReversalPost: 'stock-reversals.post',
     rfqCreate: 'rfq.create',
     poDestinationVerify: 'purchase-orders.destination.verify',
@@ -39,9 +45,36 @@ export function canReadPoGoodsReceipt(authStore) {
         PO_GR_PERMISSIONS.reverse,
         PO_GR_PERMISSIONS.release,
         PO_GR_PERMISSIONS.customsAssign,
+        PO_GR_PERMISSIONS.qcRead,
+        PO_GR_PERMISSIONS.qcStage,
+        PO_GR_PERMISSIONS.qcInspect,
         PO_GR_PERMISSIONS.rfqCreate,
         PO_GR_PERMISSIONS.poDestinationVerify,
     ])
+}
+
+export function canReadQcQueue(authStore) {
+    return hasAnyStrictPermission(authStore, [PO_GR_PERMISSIONS.qcRead])
+}
+
+export function canStageQc(authStore) {
+    return hasAnyStrictPermission(authStore, [PO_GR_PERMISSIONS.qcStage])
+}
+
+export function canInspectQc(authStore) {
+    return hasAnyStrictPermission(authStore, [PO_GR_PERMISSIONS.qcInspect])
+}
+
+export function canVerifyQcRequirement(authStore) {
+    return hasAnyStrictPermission(authStore, [PO_GR_PERMISSIONS.qcInspect])
+}
+
+export function canReverseQcTransfer(authStore) {
+    return hasAnyStrictPermission(authStore, [PO_GR_PERMISSIONS.qcStage])
+}
+
+export function canReverseQcResult(authStore) {
+    return hasAnyStrictPermission(authStore, [PO_GR_PERMISSIONS.qcInspect])
 }
 
 export function canReadCustomsQueue(authStore) {
@@ -166,6 +199,105 @@ export async function reverseGoodsReceiptStockRelease(companyId, stockReleaseId,
     return {
         status: response.status,
         message: response.data?.message || 'Pelepasan stok penerimaan berhasil dibalikkan ke Penerimaan.',
+        data: response.data?.data ?? response.data,
+    }
+}
+
+export async function listGoodsReceiptQcQueue(companyId, params = {}) {
+    const cleanParams = {}
+    for (const [key, value] of Object.entries(params)) {
+        if (value !== null && value !== undefined && value !== '') {
+            cleanParams[key] = value
+        }
+    }
+    const response = await api.get(
+        `/api/v1/inventory/companies/${companyId}/qc-queue`,
+        { params: cleanParams }
+    )
+    return response.data
+}
+
+export async function setGoodsReceiptDetailQcRequirement(companyId, detailId, payload) {
+    const response = await api.put(
+        `/api/v1/inventory/companies/${companyId}/goods-receipt-details/${detailId}/qc-requirement`,
+        payload
+    )
+    return {
+        status: response.status,
+        message: response.data?.message || 'Status kewajiban QC rincian penerimaan berhasil disimpan.',
+        data: response.data?.data ?? response.data,
+    }
+}
+
+/**
+ * Reloads a single GR detail directly from its parent PO Goods Receipt
+ * (authorized for QC inspectors via PurchaseOrderGoodsReceiptPolicy::read), decoupled from queue filters.
+ */
+export async function fetchPoGoodsReceiptDetailItem(companyId, goodsReceiptId, detailId) {
+    const receipt = await getPoGoodsReceiptDetail(companyId, goodsReceiptId)
+    const detail = extractDetailFromReceipt(receipt, detailId)
+    if (!detail) {
+        throw new Error('Rincian penerimaan tidak ditemukan pada dokumen Goods Receipt PO terbaru.')
+    }
+    return { detail, receipt }
+}
+
+export async function createGoodsReceiptQcTransfer(companyId, receiptId, payload) {
+    const response = await api.post(
+        `/api/v1/inventory/companies/${companyId}/goods-receipts/${receiptId}/qc-transfers`,
+        payload
+    )
+    return {
+        status: response.status,
+        message: response.data?.message || 'Pengajuan pemindahan stok penerimaan ke lokasi QC berhasil dicatat.',
+        data: response.data?.data ?? response.data,
+    }
+}
+
+export async function reverseGoodsReceiptQcTransfer(companyId, transferId, payload) {
+    const response = await api.post(
+        `/api/v1/inventory/companies/${companyId}/qc-transfers/${transferId}/reverse`,
+        payload
+    )
+    return {
+        status: response.status,
+        message: response.data?.message || 'Pengajuan QC berhasil dibalikkan ke lokasi Penerimaan.',
+        data: response.data?.data ?? response.data,
+    }
+}
+
+export async function createGoodsReceiptQcResult(companyId, transferId, payload) {
+    const response = await api.post(
+        `/api/v1/inventory/companies/${companyId}/qc-transfers/${transferId}/results`,
+        payload
+    )
+    return {
+        status: response.status,
+        message: response.data?.message || 'Hasil inspeksi QC berhasil dicatat.',
+        data: response.data?.data ?? response.data,
+    }
+}
+
+export async function reverseGoodsReceiptQcResult(companyId, resultId, payload) {
+    const response = await api.post(
+        `/api/v1/inventory/companies/${companyId}/qc-results/${resultId}/reverse`,
+        payload
+    )
+    return {
+        status: response.status,
+        message: response.data?.message || 'Hasil inspeksi QC berhasil dibalikkan ke status menunggu QC.',
+        data: response.data?.data ?? response.data,
+    }
+}
+
+export async function createGoodsReceiptQcPutaway(companyId, receiptId, payload) {
+    const response = await api.post(
+        `/api/v1/inventory/companies/${companyId}/goods-receipts/${receiptId}/putaways`,
+        payload
+    )
+    return {
+        status: response.status,
+        message: response.data?.message || 'Putaway stok lulus QC ke Bahan Baku berhasil diposting.',
         data: response.data?.data ?? response.data,
     }
 }

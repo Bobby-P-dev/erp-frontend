@@ -25,6 +25,8 @@ export function isActiveInternalEmployee(authStore) {
     if (!user) return false
     if (user.account_type && user.account_type !== 'employee') return false
     if (user.supplier_id != null) return false
+    const emp = user.employee ?? authStore?.profile
+    if (emp && emp.is_active === false) return false
     return true
 }
 

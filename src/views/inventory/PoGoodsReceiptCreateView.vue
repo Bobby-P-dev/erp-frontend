@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter, RouterLink } from 'vue-router'
 import {
     ArrowLeft,
@@ -28,13 +28,22 @@ import { todayWibDateString } from '../../utils/stockQuantity.js'
 import { formatDestinationLabel } from '../../utils/purchaseOrderDestination.js'
 import { formatScaledQuantity } from '../../utils/supplierPurchaseOrderShipment.js'
 import {
+    PO_GR_CROSS_TAB_CHANNEL,
     buildInitialReceiptItems,
     parseNonNegativeDecimalInput,
     validateAndBuildPoReceiptPayload,
-    isUnknownSubmitOutcome,
-    savePendingActionSnapshot,
-    loadPendingActionSnapshot,
-    clearPendingActionSnapshot,
+    isUncertainOutcome,
+    isValidPoGoodsReceiptDocument,
+    isWebLocksSupported,
+    getPendingActionStorageKey,
+    getPendingActionConfirmedMarkerKey,
+    inspectCrossTabConfirmedMarker,
+    inspectCrossTabPendingActionSnapshot,
+    migrateLegacyCrossTabSnapshot,
+    finalizeConfirmedCreatePoGrSnapshot,
+    clearVerifiedCrossTabPendingActionSnapshot,
+    broadcastCrossTabActionEvent,
+    coordinateCreatePoGrSubmit,
     shipmentHasRemainingPhysical,
     formatDetailQuantity,
 } from '../../utils/poGoodsReceipt.js'
@@ -61,11 +70,216 @@ const formItems = ref([])
 const submitting = ref(false)
 const fieldErrors = ref({})
 const generalError = ref('')
+const crossTabNotice = ref('')
+const storageIntegrityError = ref('')
+const awaitingFreshSummary = ref(false)
+const reconcilingLegacy = ref(false)
+const webLocksAvailable = ref(isWebLocksSupported())
 const pendingSnapshot = ref(null)
+const uncertainOutcome = ref(false)
 const createdReceipt = ref(null)
 
+let isComponentMounted = true
 let loadRequestToken = 0
 let submitContextToken = 0
+let loadedConfirmedMarker = null
+const inFlightRequestIds = new Set()
+let broadcastChannel = null
+
+function matchesCurrentContext(msg) {
+    if (!msg) return false
+    const ctx = recoveryContext.value
+    return (
+        msg.kind === ctx.kind
+        && Number(msg.userId) === Number(ctx.userId)
+        && Number(msg.companyId) === Number(ctx.companyId)
+        && Number(msg.resourceId) === Number(ctx.resourceId)
+    )
+}
+
+function adoptSnapshotIntoForm(snap) {
+    if (!snap?.payload) return
+    awaitingFreshSummary.value = false
+    if (summary.value?.shipment_summary) {
+        formItems.value = buildInitialReceiptItems(summary.value.shipment_summary, {
+            includePayload: snap.payload,
+        })
+    }
+    hydrateRecoverySnapshot(snap)
+}
+
+function beginPostConfirmationReload(noticeText) {
+    // Invalidate any pre-confirmation GET summary immediately, wipe stale draft,
+    // and lock Simpan until the fresh post-confirmation summary finishes loading.
+    loadRequestToken++
+    pendingSnapshot.value = null
+    uncertainOutcome.value = false
+    fieldErrors.value = {}
+    generalError.value = ''
+    formItems.value = []
+    notes.value = ''
+    awaitingFreshSummary.value = true
+    if (noticeText) {
+        crossTabNotice.value = noticeText
+    }
+    fetchSummary()
+}
+
+function handleExternalConfirmed(grnNumber = null) {
+    if (!isComponentMounted || submitting.value) return
+    beginPostConfirmationReload(
+        grnNumber
+            ? `Penerimaan ${grnNumber} telah terkonfirmasi pada tab lain. Memuat sisa fisik terbaru sebelum membuka form baru…`
+            : 'Penerimaan Goods Receipt PO telah terkonfirmasi pada tab lain. Memuat sisa fisik terbaru sebelum membuka form baru…'
+    )
+}
+
+function scheduleConfirmedLegacyCleanup(ctx) {
+    if (!isWebLocksSupported()) return
+    migrateLegacyCrossTabSnapshot(ctx).catch(() => {})
+}
+
+function handleStorageEvent(event) {
+    if (!isComponentMounted || submitting.value) return
+    const ctx = recoveryContext.value
+    const snapKey = getPendingActionStorageKey(ctx)
+    const markerKey = getPendingActionConfirmedMarkerKey(ctx)
+    if (!snapKey) return
+
+    if (event.key === markerKey && event.newValue && event.newValue !== loadedConfirmedMarker) {
+        const marker = inspectCrossTabConfirmedMarker(ctx)
+        if (marker.status === 'corrupt' || marker.status === 'read_error') {
+            storageIntegrityError.value = marker.error
+        } else if (marker.status === 'valid' && marker.marker !== loadedConfirmedMarker) {
+            handleExternalConfirmed(marker.data.confirmedByUuid[marker.data.latestClientRequestId].grnNumber)
+        }
+        return
+    }
+
+    if (event.key === snapKey) {
+        if (event.newValue) {
+            const inspected = inspectCrossTabPendingActionSnapshot(ctx)
+            if (inspected.status === 'valid') {
+                storageIntegrityError.value = ''
+                crossTabNotice.value = ''
+                adoptSnapshotIntoForm(inspected.snapshot)
+            } else if (inspected.status === 'legacy_already_confirmed') {
+                scheduleConfirmedLegacyCleanup(ctx)
+            } else if (inspected.status === 'read_error' || inspected.status === 'corrupt') {
+                storageIntegrityError.value = inspected.error
+            }
+        } else {
+            const markerInspect = inspectCrossTabConfirmedMarker(ctx)
+            if (markerInspect.status === 'read_error' || markerInspect.status === 'corrupt') {
+                storageIntegrityError.value = markerInspect.error
+                return
+            }
+            if (markerInspect.status === 'valid' && markerInspect.marker !== loadedConfirmedMarker) {
+                handleExternalConfirmed(markerInspect.data.confirmedByUuid[markerInspect.data.latestClientRequestId].grnNumber)
+            } else if (pendingSnapshot.value) {
+                pendingSnapshot.value = null
+                uncertainOutcome.value = false
+                fetchSummary()
+            }
+        }
+    }
+}
+
+function handleBroadcastMessage(event) {
+    if (!isComponentMounted || submitting.value) return
+    const msg = event?.data
+    if (!matchesCurrentContext(msg)) return
+
+    if (msg.type === 'confirmed') {
+        handleExternalConfirmed(msg.grnNumber || null)
+    } else if (msg.type === 'snapshot_saved' || msg.type === 'uncertain') {
+        const inspected = inspectCrossTabPendingActionSnapshot(recoveryContext.value)
+        if (inspected.status === 'valid') {
+            storageIntegrityError.value = ''
+            crossTabNotice.value = ''
+            adoptSnapshotIntoForm(inspected.snapshot)
+        } else if (inspected.status === 'legacy_already_confirmed') {
+            scheduleConfirmedLegacyCleanup(recoveryContext.value)
+        } else if (inspected.status === 'read_error' || inspected.status === 'corrupt') {
+            storageIntegrityError.value = inspected.error
+        }
+    } else if (msg.type === 'cleared_first_attempt') {
+        if (pendingSnapshot.value) {
+            pendingSnapshot.value = null
+            uncertainOutcome.value = false
+            fetchSummary()
+        }
+    }
+}
+
+function handleVisibilityChange() {
+    if (typeof document === 'undefined' || document.visibilityState !== 'visible') return
+    if (!isComponentMounted || !canCreate.value || submitting.value || loading.value) return
+    const ctx = recoveryContext.value
+    const snapInspect = inspectCrossTabPendingActionSnapshot(ctx)
+    const markerInspect = inspectCrossTabConfirmedMarker(ctx)
+    if (snapInspect.status === 'read_error' || snapInspect.status === 'corrupt') {
+        storageIntegrityError.value = snapInspect.error
+        return
+    }
+    if (markerInspect.status === 'read_error' || markerInspect.status === 'corrupt') {
+        storageIntegrityError.value = markerInspect.error
+        return
+    }
+    if (snapInspect.status === 'legacy_already_confirmed') {
+        scheduleConfirmedLegacyCleanup({ ...ctx })
+        if (pendingSnapshot.value) {
+            beginPostConfirmationReload('Penerimaan GR sebelumnya telah terkonfirmasi pada tab lain. Memuat sisa fisik terbaru sebelum membuka form baru…')
+        }
+        return
+    }
+    if (markerInspect.status === 'valid' && markerInspect.marker !== loadedConfirmedMarker) {
+        handleExternalConfirmed(markerInspect.data.confirmedByUuid[markerInspect.data.latestClientRequestId].grnNumber)
+        return
+    }
+    if (snapInspect.status === 'valid') {
+        if (snapInspect.source === 'local') {
+            storageIntegrityError.value = ''
+            adoptSnapshotIntoForm(snapInspect.snapshot)
+        } else if (snapInspect.source === 'session') {
+            fetchSummary()
+        }
+    }
+}
+
+onMounted(() => {
+    if (typeof window !== 'undefined') {
+        window.addEventListener('storage', handleStorageEvent)
+    }
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityChange)
+    }
+    try {
+        if (typeof BroadcastChannel === 'function') {
+            broadcastChannel = new BroadcastChannel(PO_GR_CROSS_TAB_CHANNEL)
+            broadcastChannel.addEventListener('message', handleBroadcastMessage)
+        }
+    } catch {
+        broadcastChannel = null
+    }
+})
+
+onBeforeUnmount(() => {
+    isComponentMounted = false
+    loadRequestToken++
+    submitContextToken++
+    if (typeof window !== 'undefined') {
+        window.removeEventListener('storage', handleStorageEvent)
+    }
+    if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
+    if (broadcastChannel) {
+        broadcastChannel.removeEventListener('message', handleBroadcastMessage)
+        broadcastChannel.close()
+        broadcastChannel = null
+    }
+})
 
 const recoveryContext = computed(() => ({
     kind: 'create_po_gr',
@@ -114,11 +328,24 @@ function removeManualLotRow(item, idx) {
     item.details.splice(idx, 1)
 }
 
-function hydrateRecoverySnapshot() {
-    const snap = loadPendingActionSnapshot(recoveryContext.value)
+function hydrateRecoverySnapshot(preloadedSnap = undefined) {
+    let snap = preloadedSnap
+    if (snap === undefined) {
+        const inspected = inspectCrossTabPendingActionSnapshot(recoveryContext.value)
+        if (inspected.status === 'read_error' || inspected.status === 'corrupt') {
+            storageIntegrityError.value = inspected.error
+            snap = null
+        } else {
+            snap = inspected.status === 'valid' ? inspected.snapshot : null
+        }
+    }
     pendingSnapshot.value = snap
-    if (!snap?.payload) return
+    if (!snap?.payload) {
+        uncertainOutcome.value = false
+        return
+    }
 
+    uncertainOutcome.value = true
     receiptDate.value = snap.payload.receipt_date || todayWibDateString()
     deliveryNoteNumber.value = snap.payload.delivery_note_number || ''
     shippingCarrier.value = snap.payload.shipping_carrier || ''
@@ -160,36 +387,91 @@ function hydrateRecoverySnapshot() {
     })
 }
 
-function discardPendingSnapshot() {
-    if (!pendingSnapshot.value) return
-    clearPendingActionSnapshot(recoveryContext.value, {
-        expectedClientRequestId: pendingSnapshot.value.payload.client_request_id,
-    })
-    pendingSnapshot.value = null
-}
-
 async function fetchSummary() {
     const token = ++loadRequestToken
+    const reqCompanyId = companyId.value
+    const reqShipmentId = shipmentId.value
+    const reqUserId = authStore.user?.id
     loadError.value = ''
-    if (!canCreate.value || !companyId.value || !shipmentId.value) return
+    if (!canCreate.value || !reqCompanyId || !reqShipmentId) return
+    const ctx = { ...recoveryContext.value }
+    const isCurrentLoad = () => isComponentMounted
+        && token === loadRequestToken
+        && reqCompanyId === companyId.value
+        && reqShipmentId === shipmentId.value
+        && reqUserId === authStore.user?.id
 
     loading.value = true
+    reconcilingLegacy.value = false
     try {
-        const data = await getPoShipmentReceiptSummary(companyId.value, shipmentId.value)
-        if (token !== loadRequestToken) return
+        const before = inspectCrossTabPendingActionSnapshot(ctx)
+        let migrationError = ''
+        webLocksAvailable.value = isWebLocksSupported()
+        if ((before.status === 'valid' && before.source === 'session') || before.status === 'legacy_already_confirmed') {
+            // Publish the legacy snapshot before a slow or failed summary request can leave it private to this tab.
+            reconcilingLegacy.value = true
+            const migration = await migrateLegacyCrossTabSnapshot(ctx)
+            if (!isCurrentLoad()) return
+            reconcilingLegacy.value = false
+            if (migration.reason === 'web_locks_unavailable') {
+                webLocksAvailable.value = false
+            } else if (!migration.ok) {
+                migrationError = migration.error || 'Gagal memigrasikan snapshot legacy ke penyimpanan bersama.'
+            }
+        }
+
+        const markerBeforeGet = inspectCrossTabConfirmedMarker(ctx)
+        const data = await getPoShipmentReceiptSummary(reqCompanyId, reqShipmentId)
+        if (!isCurrentLoad()) return
         summary.value = data
         receiptDate.value = todayWibDateString()
         deliveryNoteNumber.value = data?.shipment?.delivery_note_number || ''
         shippingCarrier.value = data?.shipment?.shipping_carrier || ''
         notes.value = ''
-        formItems.value = buildInitialReceiptItems(data?.shipment_summary || [])
-        hydrateRecoverySnapshot()
+
+        const snapInspect = inspectCrossTabPendingActionSnapshot(ctx)
+        const markerInspect = inspectCrossTabConfirmedMarker(ctx)
+        if (snapInspect.status === 'read_error' || snapInspect.status === 'corrupt') {
+            storageIntegrityError.value = snapInspect.error
+            formItems.value = []
+            pendingSnapshot.value = null
+            uncertainOutcome.value = false
+            return
+        }
+        if (markerInspect.status !== 'valid' && markerInspect.status !== 'empty') {
+            storageIntegrityError.value = markerInspect.error
+            formItems.value = []
+            pendingSnapshot.value = null
+            uncertainOutcome.value = false
+            return
+        }
+
+        if (markerBeforeGet.status !== markerInspect.status || markerBeforeGet.marker !== markerInspect.marker) {
+            beginPostConfirmationReload()
+            return
+        }
+
+        loadedConfirmedMarker = markerInspect.marker
+        storageIntegrityError.value = migrationError
+        const pendingSnap = snapInspect.status === 'valid' ? snapInspect.snapshot : null
+        formItems.value = buildInitialReceiptItems(data?.shipment_summary || [], {
+            includePayload: pendingSnap?.payload || null,
+        })
+        hydrateRecoverySnapshot(pendingSnap)
+        awaitingFreshSummary.value = false
+        if (crossTabNotice.value && !pendingSnap) {
+            crossTabNotice.value = crossTabNotice.value.replace(
+                /Memuat sisa fisik terbaru sebelum membuka form baru…$/,
+                'Sisa fisik terbaru telah dimuat; isi form baru hanya jika ingin mencatat penerimaan tambahan.'
+            )
+        }
     } catch (error) {
-        if (token !== loadRequestToken) return
+        if (!isCurrentLoad()) return
         loadError.value = extractApiError(error, 'Gagal memuat ringkasan penerimaan kiriman.').message
     } finally {
-        if (token === loadRequestToken) {
+        if (isCurrentLoad()) {
             loading.value = false
+            reconcilingLegacy.value = false
         }
     }
 }
@@ -198,73 +480,205 @@ watch(
     () => [companyId.value, shipmentId.value, authStore.user?.id],
     () => {
         submitContextToken++
+        submitting.value = false
         fieldErrors.value = {}
         generalError.value = ''
+        crossTabNotice.value = ''
+        storageIntegrityError.value = ''
+        awaitingFreshSummary.value = false
+        reconcilingLegacy.value = false
+        webLocksAvailable.value = isWebLocksSupported()
         pendingSnapshot.value = null
+        uncertainOutcome.value = false
         createdReceipt.value = null
         summary.value = null
+        loadedConfirmedMarker = null
         fetchSummary()
     },
     { immediate: true }
 )
 
 async function executeSubmit(payloadToSend, isRetry = false) {
-    if (submitting.value) return
+    const reqUuid = String(payloadToSend?.client_request_id ?? '').trim().toLowerCase()
+    if (submitting.value || awaitingFreshSummary.value || reconcilingLegacy.value || !reqUuid || inFlightRequestIds.has(reqUuid)) return
+
     const ctx = { ...recoveryContext.value }
     const token = ++submitContextToken
+    const wasUncertainBeforeAttempt = Boolean(isRetry || uncertainOutcome.value)
+
+    const isOriginContextActive = () =>
+        isComponentMounted
+        && token === submitContextToken
+        && Number(recoveryContext.value.userId) === Number(ctx.userId)
+        && Number(recoveryContext.value.companyId) === Number(ctx.companyId)
+        && Number(recoveryContext.value.resourceId) === Number(ctx.resourceId)
+        && (
+            !pendingSnapshot.value
+            || String(pendingSnapshot.value.payload?.client_request_id ?? '').trim().toLowerCase() === reqUuid
+        )
+
+    inFlightRequestIds.add(reqUuid)
     submitting.value = true
     fieldErrors.value = {}
     generalError.value = ''
-
-    const saved = savePendingActionSnapshot(ctx, payloadToSend)
-    if (!saved.ok) {
-        submitting.value = false
-        generalError.value = saved.error || 'Gagal menyimpan snapshot pemulihan sebelum submit.'
-        return
-    }
-    pendingSnapshot.value = saved.snapshot
+    crossTabNotice.value = ''
+    let shouldReloadFreshSummary = false
+    let confirmedGrnForReload = null
 
     try {
-        const result = await createPoGoodsReceipt(ctx.companyId, ctx.resourceId, payloadToSend)
-        clearPendingActionSnapshot(ctx, { expectedClientRequestId: payloadToSend.client_request_id })
-        if (token !== submitContextToken) return
-        pendingSnapshot.value = null
-        createdReceipt.value = result.data
-        showToast.success(
-            result.status === 200 ? 'Penerimaan Sudah Tercatat (Replay)' : 'Penerimaan PO Berhasil Dicatat',
-            result.message
-        )
-        await fetchSummary()
-    } catch (error) {
-        const parsed = extractApiError(error, 'Gagal mencatat Goods Receipt PO.')
-        if (isUnknownSubmitOutcome(parsed)) {
-            if (token !== submitContextToken) return
-            generalError.value = isRetry
-                ? `Percobaan ulang belum mendapat kepastian (${parsed.message}). Klik "Coba Ulang Pencatatan" untuk mengirim ulang UUID & payload sama.`
-                : `Hasil pencatatan belum pasti (${parsed.message}). Klik "Coba Ulang Pencatatan" untuk mengirim ulang dengan UUID & payload identik.`
-            return
-        }
+        const coord = await coordinateCreatePoGrSubmit(ctx, {
+            payload: payloadToSend,
+            isRetry,
+            expectedConfirmedMarker: loadedConfirmedMarker,
+            onExecute: async (activeSnapshot) => {
+                if (isOriginContextActive()) {
+                    pendingSnapshot.value = activeSnapshot
+                }
 
-        clearPendingActionSnapshot(ctx, { expectedClientRequestId: payloadToSend.client_request_id })
-        if (token !== submitContextToken) return
-        pendingSnapshot.value = null
+                try {
+                    const result = await createPoGoodsReceipt(ctx.companyId, ctx.resourceId, activeSnapshot.payload)
+                    const isValidDoc =
+                        (result.status === 200 || result.status === 201)
+                        && isValidPoGoodsReceiptDocument(result.data, {
+                            companyId: ctx.companyId,
+                            shipmentId: ctx.resourceId,
+                            clientRequestId: reqUuid,
+                        })
 
-        if (parsed.status === 422) {
-            fieldErrors.value = parsed.errors || {}
-            generalError.value = parsed.message
-        } else if (parsed.status === 409) {
-            generalError.value = parsed.message || 'Konflik UUID permintaan (409). Periksa riwayat GR lalu muat ulang.'
-        } else {
-            generalError.value = parsed.message
+                    if (!isValidDoc) {
+                        broadcastCrossTabActionEvent(ctx, { type: 'uncertain', clientRequestId: reqUuid })
+                        if (!isOriginContextActive()) return
+                        uncertainOutcome.value = true
+                        generalError.value =
+                            'Respons server tidak memuat data dokumen Goods Receipt PO yang valid sehingga hasil belum pasti. Gunakan "Coba Ulang Pencatatan" dengan UUID yang sama.'
+                        return
+                    }
+
+                    // Atomically write & verify confirmed marker FIRST, then clear & verify snapshot deletion under Web Lock!
+                    const finalized = await finalizeConfirmedCreatePoGrSnapshot(ctx, {
+                        expectedClientRequestId: activeSnapshot.payload.client_request_id,
+                        receiptId: result.data.id,
+                        grnNumber: result.data.grn_number,
+                    })
+
+                    if (!finalized.ok) {
+                        broadcastCrossTabActionEvent(ctx, { type: 'uncertain', clientRequestId: reqUuid })
+                        if (!isOriginContextActive()) return
+                        pendingSnapshot.value = activeSnapshot
+                        uncertainOutcome.value = true
+                        generalError.value = finalized.error
+                        return
+                    }
+
+                    // Publish cross-tab confirmation ONLY AFTER storage transition succeeded and was verified!
+                    broadcastCrossTabActionEvent(ctx, {
+                        type: 'confirmed',
+                        clientRequestId: reqUuid,
+                        receiptId: result.data.id,
+                        grnNumber: result.data.grn_number,
+                    })
+
+                    if (!isOriginContextActive()) return
+
+                    createdReceipt.value = result.data
+                    showToast.success(
+                        result.status === 200 ? 'Penerimaan Sudah Tercatat (Replay)' : 'Penerimaan PO Berhasil Dicatat',
+                        result.message
+                    )
+                    shouldReloadFreshSummary = true
+                    confirmedGrnForReload = result.data.grn_number || null
+                } catch (error) {
+                    const parsed = extractApiError(error, 'Gagal mencatat Goods Receipt PO.')
+                    if (isUncertainOutcome(parsed)) {
+                        broadcastCrossTabActionEvent(ctx, { type: 'uncertain', clientRequestId: reqUuid })
+                        if (!isOriginContextActive()) return
+                        uncertainOutcome.value = true
+                        generalError.value = isRetry
+                            ? `Percobaan ulang belum mendapat kepastian (${parsed.message}). Klik "Coba Ulang Pencatatan" untuk mengirim ulang UUID & payload sama.`
+                            : `Hasil pencatatan belum pasti (${parsed.message}). Klik "Coba Ulang Pencatatan" untuk mengirim ulang dengan UUID & payload identik.`
+                        return
+                    }
+
+                    if (wasUncertainBeforeAttempt || parsed.status === 409) {
+                        broadcastCrossTabActionEvent(ctx, { type: 'uncertain', clientRequestId: reqUuid })
+                        if (!isOriginContextActive()) return
+                        uncertainOutcome.value = true
+                        fieldErrors.value = parsed.status === 422 ? (parsed.errors || {}) : {}
+                        if (parsed.status === 401 || parsed.status === 403) {
+                            generalError.value = `${parsed.message} Percobaan ulang ditolak karena otorisasi/akses, namun hasil percobaan awal masih belum pasti. Snapshot tetap dikunci agar tidak membuat GR ganda.`
+                        } else if (parsed.status === 409) {
+                            generalError.value = `${parsed.message || 'Konflik UUID permintaan (409).'} Snapshot tetap dikunci; periksa riwayat GR dengan referensi UUID di atas.`
+                        } else {
+                            generalError.value = `${parsed.message} Percobaan ulang ditolak sementara hasil percobaan awal belum terkonfirmasi. Snapshot tetap dikunci agar tidak mengirim UUID baru.`
+                        }
+                        return
+                    }
+
+                    // Definitive rejection on the first attempt -> verify snapshot cleared under Web Lock before unlocking form!
+                    const cleared = await clearVerifiedCrossTabPendingActionSnapshot(ctx, {
+                        expectedClientRequestId: activeSnapshot.payload.client_request_id,
+                    })
+                    if (!cleared.ok) {
+                        if (!isOriginContextActive()) return
+                        pendingSnapshot.value = activeSnapshot
+                        uncertainOutcome.value = true
+                        generalError.value = `${parsed.message} Namun pembersihan snapshot gagal diverifikasi (${cleared.error}); form tetap dikunci untuk keamanan.`
+                        return
+                    }
+                    broadcastCrossTabActionEvent(ctx, {
+                        type: 'cleared_first_attempt',
+                        clientRequestId: reqUuid,
+                    })
+                    if (!isOriginContextActive()) return
+                    pendingSnapshot.value = null
+                    uncertainOutcome.value = false
+                    fieldErrors.value = parsed.status === 422 ? (parsed.errors || {}) : {}
+                    generalError.value = parsed.message
+                }
+            },
+        })
+
+        if (!coord.ok && isOriginContextActive()) {
+            if (coord.reason === 'adopted_existing' || coord.reason === 'in_flight_other_tab') {
+                if (coord.snapshot) {
+                    adoptSnapshotIntoForm(coord.snapshot)
+                    generalError.value = coord.error
+                } else {
+                    beginPostConfirmationReload(
+                        coord.error || 'Pencatatan GR telah diproses pada tab lain. Memuat sisa fisik terbaru sebelum membuka form baru…'
+                    )
+                }
+            } else if (coord.reason === 'stale_summary_confirmed_elsewhere' || coord.reason === 'already_resolved') {
+                beginPostConfirmationReload(
+                    coord.error || 'Penerimaan GR telah terkonfirmasi pada tab lain. Memuat sisa fisik terbaru sebelum membuka form baru…'
+                )
+            } else {
+                // Web Locks unavailable, storage probe/read/write failure, or corrupt snapshot -> fail closed with ZERO POST.
+                if (coord.reason === 'web_locks_unavailable') {
+                    webLocksAvailable.value = false
+                }
+                if (['storage_read_failed', 'storage_corrupt', 'marker_read_failed', 'marker_corrupt'].includes(coord.reason)) {
+                    storageIntegrityError.value = coord.error
+                }
+                generalError.value = coord.error || 'Koordinasi penyimpanan antartab gagal sehingga pengiriman ditahan.'
+            }
+        } else if (shouldReloadFreshSummary && isOriginContextActive()) {
+            beginPostConfirmationReload(
+                confirmedGrnForReload
+                    ? `Penerimaan ${confirmedGrnForReload} berhasil dikonfirmasi. Memuat sisa fisik terbaru sebelum membuka form baru…`
+                    : ''
+            )
         }
     } finally {
-        if (token === submitContextToken) {
+        inFlightRequestIds.delete(reqUuid)
+        if (isComponentMounted && token === submitContextToken) {
             submitting.value = false
         }
     }
 }
 
 async function handleSubmit() {
+    if (loading.value || awaitingFreshSummary.value || reconcilingLegacy.value || storageIntegrityError.value) return
     if (pendingSnapshot.value?.payload) {
         await executeSubmit(pendingSnapshot.value.payload, true)
         return
@@ -411,9 +825,51 @@ async function handleSubmit() {
                     </div>
                 </section>
 
+                <!-- Web Locks Unavailable Banner -->
+                <div
+                    v-if="!webLocksAvailable"
+                    role="alert"
+                    class="rounded-2xl border border-rose-300 bg-rose-50 p-4 text-xs text-rose-900 flex items-start gap-2.5"
+                >
+                    <AlertTriangle class="size-4 text-rose-600 shrink-0 mt-0.5" />
+                    <div class="space-y-1">
+                        <p class="font-bold">Koordinasi Antartab (Web Locks API) Tidak Tersedia</p>
+                        <p>
+                            Pencatatan dan percobaan ulang GR PO ditahan untuk mencegah duplikasi lintas tab.
+                            Buka aplikasi melalui <strong>HTTPS</strong> (atau <code>localhost</code>/<code>127.0.0.1</code>) pada browser modern yang mendukung Web Locks lalu muat ulang halaman ini.
+                        </p>
+                    </div>
+                </div>
+
+                <!-- Storage Integrity Error Banner -->
+                <div
+                    v-if="storageIntegrityError"
+                    role="alert"
+                    class="rounded-2xl border border-rose-300 bg-rose-50 p-4 text-xs text-rose-900 space-y-2"
+                >
+                    <div class="flex items-start gap-2 font-bold">
+                        <AlertTriangle class="size-4 text-rose-600 shrink-0 mt-0.5" />
+                        <span>{{ storageIntegrityError }}</span>
+                    </div>
+                    <BaseButton type="button" variant="secondary" size="sm" :disabled="loading" @click="fetchSummary">
+                        <RefreshCw class="size-3.5" />
+                        <span>Periksa Ulang Penyimpanan & Muat Ringkasan</span>
+                    </BaseButton>
+                </div>
+
+                <!-- Cross-Tab Confirmation Notice -->
+                <div
+                    v-if="crossTabNotice && !pendingSnapshot"
+                    role="status"
+                    class="rounded-2xl border border-blue-200 bg-blue-50 p-4 text-xs text-blue-950 flex items-start gap-2.5"
+                >
+                    <CheckCircle2 class="size-4 text-[#014BAA] shrink-0 mt-0.5" />
+                    <span>{{ crossTabNotice }}</span>
+                </div>
+
                 <!-- Recovery Banner -->
                 <div
-                    v-if="pendingSnapshot"
+                    v-if="pendingSnapshot && uncertainOutcome"
                     role="alert"
                     class="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 space-y-2.5"
                 >
@@ -423,20 +879,29 @@ async function handleSubmit() {
                     </div>
                     <p>
                         UUID: <code class="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[11px]">{{ pendingSnapshot.payload.client_request_id }}</code>.
+                        Isian dikunci pada payload awal agar tidak menghasilkan Goods Receipt PO dan posting stok ganda.
                     </p>
                     <div class="flex flex-wrap gap-2">
-                        <BaseButton type="button" variant="primary" size="sm" :disabled="submitting" @click="handleSubmit">
-                            {{ submitting ? 'Mengulang…' : 'Coba Ulang Pencatatan' }}
-                        </BaseButton>
-                        <BaseButton type="button" variant="secondary" size="sm" :disabled="submitting" @click="discardPendingSnapshot">
-                            Batalkan Snapshot & Edit Ulang
+                        <BaseButton type="button" variant="primary" size="sm" :disabled="submitting || reconcilingLegacy || !webLocksAvailable || Boolean(storageIntegrityError)" @click="handleSubmit">
+                            {{ submitting ? 'Mengulang…' : reconcilingLegacy ? 'Menyinkronkan…' : 'Coba Ulang Pencatatan' }}
                         </BaseButton>
                     </div>
                 </div>
 
+                <!-- Awaiting Fresh Summary Banner -->
+                <div
+                    v-if="awaitingFreshSummary && !pendingSnapshot"
+                    role="status"
+                    class="rounded-2xl border border-blue-200 bg-white p-6 text-center text-sm text-slate-600 space-y-2"
+                >
+                    <Loader2 class="mx-auto size-5 animate-spin text-[#014BAA]" />
+                    <p class="font-semibold text-slate-800">Memuat ringkasan kiriman terbaru setelah konfirmasi…</p>
+                    <p class="text-xs">Tombol simpan ditahan sampai sisa fisik terbaru selesai dimuat dari server.</p>
+                </div>
+
                 <!-- Not Eligible Banner -->
                 <div
-                    v-if="!canRecordThisShipment && !pendingSnapshot"
+                    v-else-if="!canRecordThisShipment && !pendingSnapshot"
                     class="rounded-2xl border border-slate-200 bg-slate-50 p-6 text-center text-sm text-slate-600 space-y-2"
                 >
                     <p class="font-semibold text-slate-800">Tidak ada sisa fisik yang dapat diterima pada kiriman ini.</p>
@@ -633,12 +1098,12 @@ async function handleSubmit() {
                         </div>
                     </section>
 
-                    <div v-if="!pendingSnapshot" class="flex justify-end gap-3">
+                    <div v-if="!(pendingSnapshot && uncertainOutcome) && !awaitingFreshSummary && !reconcilingLegacy && !storageIntegrityError" class="flex justify-end gap-3">
                         <BaseButton
                             type="submit"
                             variant="primary"
                             size="sm"
-                            :disabled="submitting"
+                            :disabled="submitting || reconcilingLegacy || Boolean(pendingSnapshot) || !webLocksAvailable"
                         >
                             <PackageCheck class="size-4" />
                             <span>{{ submitting ? 'Menyimpan Penerimaan PO…' : 'Simpan Goods Receipt PO' }}</span>

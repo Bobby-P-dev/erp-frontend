@@ -26,7 +26,7 @@ import {
     listGoodsReceiptCustomsQueue,
 } from '../../services/poGoodsReceiptServices.js'
 import { extractApiError } from '../../services/stockInventoryServices.js'
-import { formatDetailQuantity, getCustomsStatusMeta } from '../../utils/poGoodsReceipt.js'
+import { formatDetailQuantity, getCustomsStatusMeta, getQcRequirementMeta } from '../../utils/poGoodsReceipt.js'
 import { formatDate } from '../../composables/useFormatter.js'
 
 const authStore = useAuthStore()
@@ -194,7 +194,7 @@ onMounted(async () => {
                     <div>
                         <h1 class="text-xl font-extrabold text-slate-900">Antrean & Penetapan Nomor BC Exim</h1>
                         <p class="mt-0.5 text-xs text-slate-500">
-                            Tetapkan nomor BC per rincian material atau lot pada GR PO aktif. Penetapan BC tidak menambah ketersediaan stok produksi.
+                            Tetapkan nomor BC per rincian material atau lot pada GR PO aktif (boleh sebelum atau sesudah inspeksi QC). Penetapan BC tidak menambah ketersediaan stok produksi; buka Detail GR untuk melihat posisi tahap QC lengkap.
                         </p>
                     </div>
                 </div>
@@ -295,6 +295,17 @@ onMounted(async () => {
                                             </span>
                                             <span v-if="!row.is_stock_tracked" class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
                                                 Non-Stok
+                                            </span>
+                                            <span
+                                                v-else-if="row.qc_required !== undefined || row.qc_requirement_status"
+                                                class="rounded border px-1.5 py-0.5 text-[10px] font-semibold"
+                                                :class="row.qc_required === true
+                                                    ? 'border-blue-200 bg-blue-50 text-[#014BAA]'
+                                                    : row.qc_required === null
+                                                        ? 'border-amber-200 bg-amber-50 text-amber-800'
+                                                        : 'border-slate-200 bg-slate-100 text-slate-600'"
+                                            >
+                                                QC: {{ getQcRequirementMeta(row).label }}
                                             </span>
                                         </div>
                                     </td>

@@ -8,6 +8,7 @@ import {
     canCreatePoGoodsReceipt,
     canReadPoGoodsReceipt,
     canReadCustomsQueue,
+    canReadQcQueue,
 } from '../../services/poGoodsReceiptServices.js'
 
 const requireStockAccess = (extraPermissions = []) => () => {
@@ -104,6 +105,13 @@ export const inventoryRoutes = [
                 component: () => import('../../views/inventory/EximCustomsQueueView.vue'),
                 meta: { requiresAuth: true, title: 'Antrean & Penetapan Nomor BC Exim' },
                 beforeEnter: requirePoGrGuard(canReadCustomsQueue),
+            },
+            {
+                path: 'qc/queue',
+                name: 'user.inventory.qc.queue',
+                component: () => import('../../views/inventory/QcInspectionQueueView.vue'),
+                meta: { requiresAuth: true, title: 'Antrean Inspeksi QC' },
+                beforeEnter: requirePoGrGuard(canReadQcQueue),
             },
         ],
     },

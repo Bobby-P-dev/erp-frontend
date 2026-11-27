@@ -16,7 +16,7 @@ import { useFormatter } from '../../composables/useFormatter.js'
 import { useAuthStore } from '../../stores/auth.js'
 import { getGoodsReceipts } from '../../services/inventoryServices.js'
 import { canAccessStockWorkspace } from '../../services/stockInventoryServices.js'
-import { canReadCustomsQueue } from '../../services/poGoodsReceiptServices.js'
+import { canReadCustomsQueue, canReadQcQueue } from '../../services/poGoodsReceiptServices.js'
 import {
     Boxes,
     Package,
@@ -31,13 +31,15 @@ import {
     Clock,
     Check,
     Warehouse,
-    FileCheck2
+    FileCheck2,
+    ClipboardCheck
 } from '@lucide/vue'
 
 const router = useRouter()
 const authStore = useAuthStore()
 const canViewStockWorkspace = computed(() => canAccessStockWorkspace(authStore))
 const canViewCustomsQueue = computed(() => canReadCustomsQueue(authStore))
+const canViewQcQueue = computed(() => canReadQcQueue(authStore))
 const { formatDate, formatDateTime } = useFormatter()
 
 // 1. Data Table Composable
@@ -161,6 +163,15 @@ const getItemSummary = (item) => {
                 >
                     <FileCheck2 class="w-4 h-4 text-amber-700" />
                     <span>Antrean BC Exim</span>
+                </RouterLink>
+
+                <RouterLink
+                    v-if="canViewQcQueue"
+                    :to="{ name: 'user.inventory.qc.queue' }"
+                    class="px-3.5 py-2.5 text-xs font-bold text-[#014BAA] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-xl shadow-2xs transition-colors inline-flex items-center gap-2"
+                >
+                    <ClipboardCheck class="w-4 h-4 text-[#014BAA]" />
+                    <span>Antrean QC</span>
                 </RouterLink>
 
                 <button

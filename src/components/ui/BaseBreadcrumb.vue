@@ -183,6 +183,10 @@ const ROUTE_BREADCRUMBS = {
         { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
         { label: 'Antrean BC Exim' }
     ],
+    'user.inventory.qc.queue': [
+        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Antrean Inspeksi QC' }
+    ],
 
     // Admin Master Data - Core
     'admin.dashboard': [],

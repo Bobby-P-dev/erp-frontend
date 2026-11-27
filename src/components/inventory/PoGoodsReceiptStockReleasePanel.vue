@@ -10,8 +10,10 @@ import { generateUuidV4 } from '../../utils/uuid.js'
 import { lineAllowsFraction } from '../../utils/supplierPurchaseOrderShipment.js'
 import {
     filterActiveRawMaterialLocations,
+    getDetailStageAllocationQuantity,
+    getQcRequirementStatus,
     validateAndBuildStockReleasePayload,
-    isUnknownSubmitOutcome,
+    isUncertainOutcome,
     isValidStockReleaseDocument,
     savePendingActionSnapshot,
     loadPendingActionSnapshot,
@@ -26,7 +28,7 @@ const props = defineProps({
     receipt: { type: Object, required: true },
 })
 
-const emit = defineEmits(['released'])
+const emit = defineEmits(['released', 'reload-detail'])
 const authStore = useAuthStore()
 
 const locations = ref([])
@@ -64,25 +66,33 @@ const flatDetails = computed(() => {
     ;(props.receipt?.items || []).forEach((item) => {
         const allowsFraction = lineAllowsFraction(item)
         ;(item.details || []).forEach((detail) => {
-            const held = hasPositiveScaled(detail.quantity_held)
+            const receivingHeld = getDetailStageAllocationQuantity(detail, 'receiving_held')
+            const held = hasPositiveScaled(receivingHeld)
             const hasBc = detail.customs_status === 'assigned' && Boolean(String(detail.customs_document_number || '').trim())
             const isTracked = Boolean(detail.is_stock_tracked)
+            const qcStatus = getQcRequirementStatus(detail)
             let blockReason = ''
             if (!isTracked) {
                 blockReason = 'Item non-stok (tidak dilacak di ledger)'
+            } else if (qcStatus === 'required') {
+                blockReason = 'Material wajib QC — gunakan alur Pengajuan QC → Inspeksi → Putaway QC'
+            } else if (qcStatus === 'unverified') {
+                blockReason = 'Kewajiban QC belum diverifikasi — pelepasan ditahan sampai QC menetapkan wajib/tidak wajib QC'
             } else if (!held) {
-                blockReason = 'Seluruh kuantitas sudah dilepas atau tidak tertahan'
+                blockReason = 'Seluruh kuantitas Penerimaan sudah dilepas atau tidak tertahan'
             } else if (!hasBc) {
                 blockReason = 'Menunggu penetapan nomor BC oleh Exim'
             }
 
             out.push({
                 ...detail,
+                quantity_held: receivingHeld,
                 item_description: item.item_description,
                 unit_code: item.unit?.code || '',
                 unit_name: item.unit?.name || '',
                 allows_fraction: allowsFraction,
-                releasable: isTracked && held && hasBc,
+                qc_status: qcStatus,
+                releasable: isTracked && qcStatus === 'not_required' && held && hasBc,
                 blockReason,
             })
         })
@@ -91,7 +101,11 @@ const flatDetails = computed(() => {
 })
 
 const releasableDetails = computed(() => flatDetails.value.filter((d) => d.releasable))
-const hasAnyHeld = computed(() => flatDetails.value.some((d) => hasPositiveScaled(d.quantity_held)))
+const hasAnyNonQcHeld = computed(() =>
+    flatDetails.value.some((d) => d.qc_status !== 'required' && hasPositiveScaled(d.quantity_held))
+)
+const hasAnyHeld = computed(() => hasAnyNonQcHeld.value)
+const hasLocationError = computed(() => Boolean(fieldErrors.value.source_location_id || fieldErrors.value.destination_location_id))
 const isPostedReceipt = computed(
     () => props.receipt?.status === 'completed' && props.receipt?.posting_status === 'posted' && Boolean(props.receipt?.stock_posting_id)
 )
@@ -177,7 +191,7 @@ watch(
 )
 
 function isUncertainReleaseError(parsedError) {
-    return isUnknownSubmitOutcome(parsedError) || parsedError?.status === 408
+    return isUncertainOutcome(parsedError)
 }
 
 async function executeRelease(payloadToSend, isRetry = false) {
@@ -383,6 +397,12 @@ async function handleSubmit() {
                     {{ Array.isArray(messages) ? messages[0] : messages }}
                 </li>
             </ul>
+            <div v-if="hasLocationError" class="pt-1">
+                <BaseButton type="button" variant="secondary" size="sm" @click="loadRawMaterialLocations(); emit('reload-detail')">
+                    <RefreshCw class="size-3.5" />
+                    <span>Muat Ulang Data & Lokasi</span>
+                </BaseButton>
+            </div>
         </div>
 
         <!-- Destination Raw Material Location Picker -->

@@ -348,6 +348,7 @@ function makeStatefulBackend() {
                     po_status: poStatus,
                     purchase_order_shipment_id: 14,
                     shipment_number: 'SHP-2026-0001',
+                    client_request_id: body.client_request_id,
                     status: 'completed',
                     posting_status: 'posted',
                     stock_posting_id: 108,
@@ -630,6 +631,7 @@ function makeStatefulBackend() {
                     status: 'reversed',
                     reversed_at: '2026-11-26T09:10:00Z',
                     reversed_by_user: { name: 'Gudang Pilot' },
+                    reversal_client_request_id: body.client_request_id,
                     reversal_reason: body.reason,
                     reversal_stock_posting_id: 220 + relId,
                     reversal_stock_reversal_id: 14 + relId,
@@ -728,9 +730,15 @@ try {
         await page.locator('#rej-0-1').fill('2')
         await page.locator('#reason-0-1').fill('Kemasan basah')
 
-        // First submit hits simulated 503 -> recovery banner appears -> retry sends IDENTICAL UUID!
+        // First submit hits simulated 503 -> recovery banner appears -> NO discard button, inputs locked -> retry sends IDENTICAL UUID!
         await page.getByRole('button', { name: 'Simpan Goods Receipt PO' }).click()
-        await page.getByText('Hasil Pencatatan GR Belum Pasti').waitFor()
+        await page.getByText(/Hasil pencatatan belum pasti/i).waitFor()
+        assert.equal(
+            await page.getByRole('button', { name: 'Batalkan Snapshot & Edit Ulang' }).count(),
+            0,
+            'P1 regression: Batalkan Snapshot & Edit Ulang must NOT be rendered while GR submit outcome is uncertain'
+        )
+        assert.equal(await page.locator('#acc-0-0').isDisabled(), true, 'Inputs must stay locked while GR submit outcome is uncertain')
         await page.getByRole('button', { name: 'Coba Ulang Pencatatan' }).click()
         await page.getByRole('link', { name: /Buka Detail GRN-2026-0091/ }).waitFor()
         const uuids = backend.getCapturedGrUuids()
@@ -1119,6 +1127,554 @@ try {
             throw err
         }
         await page.close()
+
+        // 6. Cross-tab P1 regression (same browser context/profile):
+        //    - Commit 5 kg + 503 on Tab A -> open Tab B -> close Tab A & B -> reopen Tab C -> retry identical UUID & payload (200 replay, 1 GR)
+        //    - Isolation: different user / company / shipment must NOT adopt snapshot
+        //    - Two already-open tabs racing submit -> ONLY ONE POST & ONE GR
+        const xtabCtx = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height } })
+        const xtabErrors = []
+        const xtabPosts = []
+        const xtabGrs = new Map() // shipmentId -> array of GRs
+        const xtabByUuid = new Map() // `${companyId}:${uuid}` -> gr
+        const lotRemaining = new Map([['10:14', 10], ['10:15', 10], ['10:16', 10], ['10:17', 10], ['10:18', 10], ['10:19', 10], ['10:20', 10], ['10:21', 10], ['10:22', 10], ['20:14', 10]])
+        let nextXtabGrId = 901
+        let inject503OnceForShipment = 14
+        let delayOnceForShipment = 15
+
+        await xtabCtx.route('**/api/**', async (route) => {
+            const req = route.request()
+            const method = req.method()
+            const pathname = new URL(req.url()).pathname
+            const sumMatch = pathname.match(/^\/api\/v1\/inventory\/companies\/(\d+)\/purchase-order-shipments\/(\d+)\/receipt-summary$/)
+            if (sumMatch && method === 'GET') {
+                const cId = Number(sumMatch[1])
+                const sId = Number(sumMatch[2])
+                const rem = lotRemaining.get(`${cId}:${sId}`) ?? 10
+                const rec = 10 - rem
+                return route.fulfill({
+                    status: 200,
+                    json: {
+                        data: {
+                            shipment: {
+                                id: sId,
+                                shipment_number: `SHP-XT-${sId}`,
+                                status: 'active',
+                                delivery_note_number: `SJ-XT-${sId}`,
+                                supplier_customs_document_number: 'BC-REF',
+                                receiving_destination: { warehouse_code: 'WH-A', warehouse_name: 'Gudang A', location_code: 'REC-A', location_name: 'Penerimaan A' },
+                            },
+                            purchase_order: { id: 1, po_number: 'PO-XT-01', status: rec > 0 ? 'partially_received' : 'acknowledged', supplier_name: 'PT Pemasok' },
+                            shipment_summary: [{
+                                purchase_order_shipment_item_id: 50 + sId,
+                                purchase_order_item_id: 10,
+                                item_id: 9,
+                                item_name: 'Resin ABS Pilot',
+                                unit_code: 'kg',
+                                unit_name: 'Kilogram',
+                                shipped_quantity: '30.0000',
+                                received_quantity: rec.toFixed(4),
+                                remaining_quantity: (30 - rec).toFixed(4),
+                                has_supplier_lots: true,
+                                lots: [
+                                    { purchase_order_shipment_item_lot_id: 700 + sId, lot_number: 'LOT-10', shipped_quantity: '10.0000', received_quantity: rec.toFixed(4), remaining_quantity: rem.toFixed(4) },
+                                    { purchase_order_shipment_item_lot_id: 800 + sId, lot_number: 'LOT-20', shipped_quantity: '20.0000', received_quantity: '0.0000', remaining_quantity: '20.0000' },
+                                ],
+                            }],
+                            purchase_order_summary: [{
+                                purchase_order_item_id: 10,
+                                item_name: 'Resin ABS Pilot',
+                                unit_code: 'kg',
+                                unit_name: 'Kilogram',
+                                ordered_quantity: '50.0000',
+                                accepted_quantity: rec.toFixed(4),
+                                rejected_quantity: '0.0000',
+                                remaining_quantity: (50 - rec).toFixed(4),
+                            }],
+                            goods_receipts: xtabGrs.get(sId) || [],
+                        },
+                    },
+                })
+            }
+            const postMatch = pathname.match(/^\/api\/v1\/inventory\/companies\/(\d+)\/purchase-order-shipments\/(\d+)\/goods-receipts$/)
+            if (postMatch && method === 'POST') {
+                const cId = Number(postMatch[1])
+                const sId = Number(postMatch[2])
+                const body = req.postDataJSON()
+                if (delayOnceForShipment === sId) {
+                    delayOnceForShipment = null
+                    await new Promise((r) => setTimeout(r, 220))
+                }
+                const uuidKey = `${cId}:${body.client_request_id}`
+                if (xtabByUuid.has(uuidKey)) {
+                    const existing = xtabByUuid.get(uuidKey)
+                    xtabPosts.push({ sId, body, status: 200, grId: existing.id })
+                    return route.fulfill({ status: 200, json: { success: true, message: 'Replay GR', data: existing } })
+                }
+                const qty = Number(body.items?.[0]?.details?.[0]?.quantity_accepted || 0)
+                const curRem = lotRemaining.get(`${cId}:${sId}`) ?? 10
+                lotRemaining.set(`${cId}:${sId}`, Math.max(0, curRem - qty))
+                const gr = {
+                    id: nextXtabGrId++,
+                    grn_number: `GRN-XT-${nextXtabGrId}`,
+                    company_id: cId,
+                    purchase_order_shipment_id: sId,
+                    client_request_id: body.client_request_id,
+                    status: 'completed',
+                    posting_status: 'posted',
+                    items: [{ id: 1, details: [{ id: 1, quantity_accepted: qty.toFixed(4) }] }],
+                }
+                xtabByUuid.set(uuidKey, gr)
+                xtabGrs.set(sId, [...(xtabGrs.get(sId) || []), gr])
+                if (inject503OnceForShipment === sId) {
+                    inject503OnceForShipment = null
+                    xtabPosts.push({ sId, body, status: 503, committedGrId: gr.id })
+                    return route.fulfill({ status: 503, json: { message: 'Gateway timeout simulasi pasca commit' } })
+                }
+                xtabPosts.push({ sId, body, status: 201, grId: gr.id })
+                return route.fulfill({ status: 201, json: { success: true, message: 'GR tercatat', data: gr } })
+            }
+            return route.fulfill({ status: 200, json: { data: [] } })
+        })
+
+        const openXtab = async (userId, cId, sId) => {
+            const p = await xtabCtx.newPage()
+            p.setDefaultTimeout(10000)
+            p.on('pageerror', (e) => xtabErrors.push(e.message))
+            await p.goto(baseUrl)
+            await p.evaluate(({ uId, compId, shipId }) => {
+                window.setAuthUser({
+                    id: uId,
+                    account_type: 'employee',
+                    employee: { company_id: compId, is_active: true, company: { id: compId, name: `PT ${compId}` } },
+                    roles: [],
+                    all_permissions: ['goods-receipts.create', 'goods-receipts.read'],
+                })
+                return window.navigateTo({ name: 'user.inventory.po-goods-receipts.record', params: { companyId: compId, shipmentId: shipId } })
+            }, { uId: userId, compId: cId, shipId: sId })
+            await p.getByRole('heading', { name: 'Catat Penerimaan Barang PO' }).waitFor()
+            return p
+        }
+
+        // Tab A commits 5 kg + gets 503
+        const tabA = await openXtab(101, 10, 14)
+        await tabA.locator('#acc-0-0').fill('5')
+        await tabA.getByRole('button', { name: 'Simpan Goods Receipt PO' }).click()
+        await tabA.getByText(/Hasil pencatatan belum pasti/i).waitFor()
+        const s14First = xtabPosts.filter((p) => p.sId === 14)
+        assert.equal(s14First.length, 1)
+        const expectedUuid = s14First[0].body.client_request_id
+
+        // Tab B opens independently -> sees snapshot & Coba Ulang Pencatatan with Tab A's UUID
+        const tabB = await openXtab(101, 10, 14)
+        await tabB.getByText(expectedUuid).waitFor()
+        assert.equal(await tabB.locator('#acc-0-0').isDisabled(), true)
+        assert.equal(await tabB.locator('#acc-0-0').inputValue(), '5.0000')
+
+        // Close Tab A & Tab B, open Tab C -> snapshot survives closing origin tab!
+        await tabA.close()
+        await tabB.close()
+        const tabC = await openXtab(101, 10, 14)
+        await tabC.getByText(expectedUuid).waitFor()
+
+        // Isolation checks: other user, other company, other shipment must NOT adopt snapshot
+        const tabOtherUser = await openXtab(999, 10, 14)
+        assert.equal(await tabOtherUser.getByRole('button', { name: 'Coba Ulang Pencatatan' }).count(), 0)
+        await tabOtherUser.close()
+        const tabOtherCompany = await openXtab(101, 20, 14)
+        assert.equal(await tabOtherCompany.getByRole('button', { name: 'Coba Ulang Pencatatan' }).count(), 0)
+        await tabOtherCompany.close()
+        const tabOtherShipment = await openXtab(101, 10, 15)
+        assert.equal(await tabOtherShipment.getByRole('button', { name: 'Coba Ulang Pencatatan' }).count(), 0)
+        await tabOtherShipment.close()
+
+        // Retry from Tab C -> identical payload & UUID -> 200 replay, still only 1 GR!
+        await tabC.getByRole('button', { name: 'Coba Ulang Pencatatan' }).click()
+        await tabC.getByRole('link', { name: /Buka Detail GRN-XT-/ }).waitFor()
+        const s14Posts = xtabPosts.filter((p) => p.sId === 14)
+        assert.equal(s14Posts.length, 2)
+        assert.deepEqual(s14Posts[0].body, s14Posts[1].body)
+        assert.equal(s14Posts[1].status, 200)
+        assert.equal((xtabGrs.get(14) || []).length, 1)
+        await tabC.close()
+
+        // Two tabs ALREADY OPEN on shipment #15 racing submit simultaneously -> ONLY ONE POST & ONE GR!
+        const race1 = await openXtab(101, 10, 15)
+        const race2 = await openXtab(101, 10, 15)
+        await race1.locator('#acc-0-0').fill('5')
+        await race2.locator('#acc-0-0').fill('5')
+        await Promise.all([
+            race1.getByRole('button', { name: 'Simpan Goods Receipt PO' }).click(),
+            race2.getByRole('button', { name: 'Simpan Goods Receipt PO' }).click(),
+        ])
+        await race1.waitForTimeout(500)
+        const s15Posts = xtabPosts.filter((p) => p.sId === 15)
+        assert.equal(s15Posts.length, 1, 'Simultaneous two-tab submit must produce ONLY ONE POST')
+        assert.equal((xtabGrs.get(15) || []).length, 1)
+        assert.equal(await race1.locator('#acc-0-0').inputValue(), '')
+        assert.equal(await race2.locator('#acc-0-0').inputValue(), '')
+        await race1.close()
+        await race2.close()
+
+        // Hardening A (simulated API): Tab A gets 201 for 5 kg, confirmed marker write fails, Tab B's GET summary is held ->
+        // Tab B does NOT send new UUID -> storage recovers -> retry original UUID returns 200 SAME GR (1 GR total)!
+        const mkTabA = await openXtab(101, 10, 16)
+        const mkTabB = await openXtab(101, 10, 16)
+        await mkTabA.locator('#acc-0-0').fill('5')
+        await mkTabB.locator('#acc-0-0').fill('5')
+        await mkTabA.evaluate(() => {
+            window.__origSet = Storage.prototype.setItem
+            window.__failMarker = true
+            Storage.prototype.setItem = function (k, v) {
+                if (window.__failMarker && String(k).includes('inventory.poGrAction.confirmed.v1')) {
+                    throw new DOMException('Simulated marker quota error', 'QuotaExceededError')
+                }
+                return window.__origSet.call(this, k, v)
+            }
+        })
+        const mkResolvers = []
+        let holdMkB = true
+        await mkTabB.route('**/receipt-summary', async (route) => {
+            if (holdMkB) await new Promise((r) => mkResolvers.push(r))
+            return route.fallback()
+        })
+        await mkTabA.getByRole('button', { name: 'Simpan Goods Receipt PO' }).click()
+        await mkTabA.getByText(/penanda konfirmasi/i).waitFor()
+        await mkTabB.waitForTimeout(150)
+        assert.equal(await mkTabB.getByRole('button', { name: 'Simpan Goods Receipt PO' }).count(), 0)
+        assert.equal(xtabPosts.filter((p) => p.sId === 16).length, 1)
+
+        await mkTabA.evaluate(() => {
+            window.__failMarker = false
+            Storage.prototype.setItem = window.__origSet
+        })
+        await mkTabA.getByRole('button', { name: 'Coba Ulang Pencatatan' }).click()
+        await mkTabA.getByRole('link', { name: /Buka Detail GRN-XT-/ }).waitFor()
+        // Tab B MUST stay locked while its post-confirmation GET summary is still held
+        await mkTabB.waitForTimeout(100)
+        assert.equal(await mkTabB.getByRole('button', { name: 'Simpan Goods Receipt PO' }).count(), 0)
+        holdMkB = false
+        while (mkResolvers.length) mkResolvers.shift()()
+        await mkTabB.waitForFunction(() => document.querySelector('#acc-0-0')?.value === '')
+        const s16Posts = xtabPosts.filter((p) => p.sId === 16)
+        assert.equal(s16Posts.length, 2)
+        assert.equal(s16Posts[1].status, 200)
+        assert.deepEqual(s16Posts[0].body, s16Posts[1].body)
+        assert.equal((xtabGrs.get(16) || []).length, 1)
+        await mkTabA.close()
+        await mkTabB.close()
+
+        // Hardening B (simulated API): Web Locks unavailable on two tabs -> ZERO POST & clear message
+        const openNoLocksTab = async (sId) => {
+            const p = await xtabCtx.newPage()
+            p.setDefaultTimeout(10000)
+            p.on('pageerror', (e) => xtabErrors.push(e.message))
+            await p.addInitScript(() => {
+                Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true })
+            })
+            await p.goto(baseUrl)
+            await p.evaluate((shipId) => {
+                window.setAuthUser({
+                    id: 101,
+                    account_type: 'employee',
+                    employee: { company_id: 10, is_active: true, company: { id: 10, name: 'PT 10' } },
+                    roles: [],
+                    all_permissions: ['goods-receipts.create', 'goods-receipts.read'],
+                })
+                return window.navigateTo({ name: 'user.inventory.po-goods-receipts.record', params: { companyId: 10, shipmentId: shipId } })
+            }, sId)
+            await p.getByRole('heading', { name: 'Catat Penerimaan Barang PO' }).waitFor()
+            return p
+        }
+        const nl1 = await openNoLocksTab(17)
+        const nl2 = await openNoLocksTab(17)
+        await nl1.getByText(/Web Locks/i).first().waitFor()
+        await nl1.locator('#acc-0-0').fill('5')
+        await nl2.locator('#acc-0-0').fill('5')
+        await Promise.all([
+            nl1.getByRole('button', { name: 'Simpan Goods Receipt PO' }).click({ force: true }),
+            nl2.getByRole('button', { name: 'Simpan Goods Receipt PO' }).click({ force: true }),
+        ])
+        await nl1.waitForTimeout(150)
+        assert.equal(xtabPosts.filter((p) => p.sId === 17).length, 0, 'Web Locks unavailable must produce 0 POST')
+        await nl1.close()
+        await nl2.close()
+
+        // Hardening C (simulated API): Storage probe passes, snapshot getItem throws -> 0 POST & snapshot intact
+        const reTab = await openXtab(101, 10, 18)
+        const reKey = 'inventory.poGrAction.pending.v1:create_po_gr:u101:c10:r18'
+        await reTab.evaluate((k) => {
+            localStorage.setItem(k, JSON.stringify({
+                kind: 'create_po_gr',
+                userId: 101,
+                companyId: 10,
+                resourceId: 18,
+                savedAt: new Date().toISOString(),
+                payload: {
+                    client_request_id: '88888888-8888-4888-8888-888888888888',
+                    receipt_date: '2026-11-27',
+                    items: [{ purchase_order_shipment_item_id: 68, details: [{ purchase_order_shipment_item_lot_id: 718, quantity_accepted: '5.0000', quantity_rejected: '0.0000' }] }],
+                },
+            }))
+            window.__origGet = Storage.prototype.getItem
+            Storage.prototype.getItem = function (key) {
+                if (key === k) throw new DOMException('Simulated read fail', 'SecurityError')
+                return window.__origGet.call(this, key)
+            }
+        }, reKey)
+        await reTab.locator('#acc-0-0').fill('5')
+        await reTab.getByRole('button', { name: 'Simpan Goods Receipt PO' }).click()
+        await reTab.locator('[role="alert"]').first().waitFor()
+        assert.equal(xtabPosts.filter((p) => p.sId === 18).length, 0)
+        const intactUuid = await reTab.evaluate((k) => {
+            Storage.prototype.getItem = window.__origGet
+            return JSON.parse(localStorage.getItem(k)).payload.client_request_id
+        }, reKey)
+        assert.equal(intactUuid, '88888888-8888-4888-8888-888888888888')
+        await reTab.close()
+
+        // Hardening D (P1 legacy migration race): Tab A has legacy sessionStorage UUID, localStorage has Tab B's active UUID + payload ->
+        // Tab A read-only load & retry MUST keep Tab B's active UUID & full payload intact!
+        const p1LegKey = 'inventory.poGrAction.pending.v1:create_po_gr:u101:c10:r19'
+        const p1LegacyUuid = '11111111-1919-4111-8111-111111111111'
+        const p1TabBUuid = '22222222-1919-4222-8222-222222222222'
+        const p1TabA = await openXtab(101, 10, 19)
+        await p1TabA.evaluate(({ k, legUuid, bUuid }) => {
+            sessionStorage.setItem(k, JSON.stringify({
+                kind: 'create_po_gr',
+                userId: 101,
+                companyId: 10,
+                resourceId: 19,
+                savedAt: new Date().toISOString(),
+                payload: {
+                    client_request_id: legUuid,
+                    receipt_date: '2026-11-27',
+                    notes: 'Legacy A',
+                    items: [{ purchase_order_shipment_item_id: 69, details: [{ purchase_order_shipment_item_lot_id: 719, quantity_accepted: '5.0000', quantity_rejected: '0.0000' }] }],
+                },
+            }))
+            localStorage.setItem(k, JSON.stringify({
+                kind: 'create_po_gr',
+                userId: 101,
+                companyId: 10,
+                resourceId: 19,
+                savedAt: new Date().toISOString(),
+                payload: {
+                    client_request_id: bUuid,
+                    receipt_date: '2026-11-27',
+                    notes: 'Tab B aktif',
+                    items: [{ purchase_order_shipment_item_id: 69, details: [{ purchase_order_shipment_item_lot_id: 719, quantity_accepted: '6.0000', quantity_rejected: '0.0000' }] }],
+                },
+            }))
+        }, { k: p1LegKey, legUuid: p1LegacyUuid, bUuid: p1TabBUuid })
+        await p1TabA.evaluate(() => window.navigateTo({ name: 'user.dashboard' }))
+        await p1TabA.evaluate(() => window.navigateTo({ name: 'user.inventory.po-goods-receipts.record', params: { companyId: 10, shipmentId: 19 } }))
+        await p1TabA.getByText(p1TabBUuid).waitFor()
+        assert.equal(await p1TabA.locator('#acc-0-0').inputValue(), '6.0000')
+        await p1TabA.getByRole('button', { name: 'Coba Ulang Pencatatan' }).click()
+        await p1TabA.getByRole('link', { name: /Buka Detail GRN-XT-/ }).waitFor()
+        const s19Posts = xtabPosts.filter((p) => p.sId === 19)
+        assert.equal(s19Posts.length, 1)
+        assert.equal(s19Posts[0].body.client_request_id, p1TabBUuid)
+        assert.equal(s19Posts[0].body.notes, 'Tab B aktif')
+        await p1TabA.close()
+
+        // Hardening E (P2 confirmed legacy non-resurrection): Tab A has legacy sessionStorage copy, Tab B replays 200 ->
+        // Tab A cleans confirmed legacy without resurrecting to localStorage -> Tab C sees 0 retry & can submit follow-up 5 kg with NEW UUID!
+        const p2Key = 'inventory.poGrAction.pending.v1:create_po_gr:u101:c10:r20'
+        const p2Uuid = '44444444-2020-4444-8444-444444444444'
+        // Pre-commit GR on shipment #20 with p2Uuid so replay returns 200
+        const preGr20 = {
+            id: nextXtabGrId++,
+            grn_number: `GRN-XT-${nextXtabGrId}`,
+            company_id: 10,
+            purchase_order_shipment_id: 20,
+            client_request_id: p2Uuid,
+            status: 'completed',
+            posting_status: 'posted',
+            items: [{ id: 1, details: [{ id: 1, quantity_accepted: '5.0000' }] }],
+        }
+        xtabByUuid.set(`10:${p2Uuid}`, preGr20)
+        xtabGrs.set(20, [preGr20])
+        lotRemaining.set('10:20', 5)
+
+        const p2TabA = await openXtab(101, 10, 20)
+        await p2TabA.evaluate(({ k, uuid }) => {
+            const snap = JSON.stringify({
+                kind: 'create_po_gr',
+                userId: 101,
+                companyId: 10,
+                resourceId: 20,
+                savedAt: new Date().toISOString(),
+                payload: {
+                    client_request_id: uuid,
+                    receipt_date: '2026-11-27',
+                    items: [{ purchase_order_shipment_item_id: 70, details: [{ purchase_order_shipment_item_lot_id: 720, quantity_accepted: '5.0000', quantity_rejected: '0.0000' }] }],
+                },
+            })
+            sessionStorage.setItem(k, snap)
+            localStorage.setItem(k, snap)
+        }, { k: p2Key, uuid: p2Uuid })
+        await p2TabA.evaluate(() => window.navigateTo({ name: 'user.dashboard' }))
+        await p2TabA.evaluate(() => window.navigateTo({ name: 'user.inventory.po-goods-receipts.record', params: { companyId: 10, shipmentId: 20 } }))
+        await p2TabA.getByText(p2Uuid).waitFor()
+
+        const p2TabB = await openXtab(101, 10, 20)
+        await p2TabB.getByRole('button', { name: 'Coba Ulang Pencatatan' }).click()
+        await p2TabB.getByRole('link', { name: /Buka Detail GRN-XT-/ }).waitFor()
+        await p2TabA.waitForFunction((k) => localStorage.getItem(k) === null && sessionStorage.getItem(k) === null, p2Key)
+
+        const p2TabC = await openXtab(101, 10, 20)
+        assert.equal(await p2TabC.getByRole('button', { name: 'Coba Ulang Pencatatan' }).count(), 0)
+        assert.equal(await p2TabC.evaluate((k) => localStorage.getItem(k), p2Key), null)
+        await p2TabC.locator('#acc-0-0').fill('5')
+        await p2TabC.getByRole('button', { name: 'Simpan Goods Receipt PO' }).click()
+        await p2TabC.getByRole('link', { name: /Buka Detail GRN-XT-/ }).waitFor()
+        const s20Posts = xtabPosts.filter((p) => p.sId === 20)
+        assert.equal(s20Posts.length, 2)
+        assert.equal(s20Posts[0].status, 200)
+        assert.equal(s20Posts[0].grId, preGr20.id)
+        assert.equal(s20Posts[1].status, 201)
+        assert.notEqual(s20Posts[1].body.client_request_id, p2Uuid)
+        await p2TabA.close()
+        await p2TabB.close()
+        await p2TabC.close()
+
+        // Hardening F (P1 eager legacy migration before retry click):
+        // Tab A has an unconfirmed legacy snapshot only in sessionStorage and its summary GET is held.
+        // Migration must finish before the GET starts, so Tab B can open while Tab A is still loading.
+        // Tab B immediately adopts original UUID & 5 kg payload (0 new UUID POST) and retries 200 SAME GR!
+        const fKey = 'inventory.poGrAction.pending.v1:create_po_gr:u101:c10:r21'
+        const fUuid = 'f1f1f1f1-2121-4f1f-8f1f-f1f1f1f1f1f1'
+        const preGr21 = {
+            id: nextXtabGrId++,
+            grn_number: `GRN-XT-${nextXtabGrId}`,
+            company_id: 10,
+            purchase_order_shipment_id: 21,
+            client_request_id: fUuid,
+            status: 'completed',
+            posting_status: 'posted',
+            items: [{ id: 1, details: [{ id: 1, quantity_accepted: '5.0000' }] }],
+        }
+        xtabByUuid.set(`10:${fUuid}`, preGr21)
+        xtabGrs.set(21, [preGr21])
+        lotRemaining.set('10:21', 5)
+
+        const fTabA = await openXtab(101, 10, 21)
+        await fTabA.evaluate(({ k, uuid }) => {
+            localStorage.removeItem(k)
+            sessionStorage.setItem(k, JSON.stringify({
+                kind: 'create_po_gr',
+                userId: 101,
+                companyId: 10,
+                resourceId: 21,
+                savedAt: new Date().toISOString(),
+                payload: {
+                    client_request_id: uuid,
+                    receipt_date: '2026-11-27',
+                    items: [{ purchase_order_shipment_item_id: 71, details: [{ purchase_order_shipment_item_lot_id: 721, quantity_accepted: '5.0000', quantity_rejected: '0.0000' }] }],
+                },
+            }))
+        }, { k: fKey, uuid: fUuid })
+        await fTabA.evaluate(() => window.navigateTo({ name: 'user.dashboard' }))
+        let finishFGet
+        const holdFGet = new Promise((resolve) => { finishFGet = resolve })
+        let startFGet
+        const fGetStarted = new Promise((resolve) => { startFGet = resolve })
+        await fTabA.route('**/receipt-summary', async (route) => {
+            startFGet()
+            await holdFGet
+            return route.fallback()
+        })
+        await fTabA.evaluate(() => window.navigateTo({ name: 'user.inventory.po-goods-receipts.record', params: { companyId: 10, shipmentId: 21 } }))
+        try {
+            await fGetStarted
+            assert.equal(await fTabA.evaluate((k) => JSON.parse(localStorage.getItem(k))?.payload.client_request_id, fKey), fUuid)
+            assert.equal(xtabPosts.filter((p) => p.sId === 21).length, 0)
+
+            const fTabB = await openXtab(101, 10, 21)
+            await fTabB.getByRole('button', { name: 'Coba Ulang Pencatatan' }).waitFor()
+            await fTabB.getByText(fUuid).waitFor()
+            assert.equal(await fTabB.getByRole('button', { name: 'Simpan Goods Receipt PO' }).count(), 0)
+            assert.equal(await fTabB.locator('#acc-0-0').inputValue(), '5.0000')
+            await fTabB.getByRole('button', { name: 'Coba Ulang Pencatatan' }).click()
+            await fTabB.getByRole('link', { name: /Buka Detail GRN-XT-/ }).waitFor()
+            const s21Posts = xtabPosts.filter((p) => p.sId === 21)
+            assert.equal(s21Posts.length, 1)
+            assert.equal(s21Posts[0].status, 200)
+            assert.equal(s21Posts[0].grId, preGr21.id)
+            assert.equal(s21Posts[0].body.client_request_id, fUuid)
+            assert.equal((xtabGrs.get(21) || []).length, 1)
+            assert.equal(lotRemaining.get('10:21'), 5)
+            await fTabB.close()
+        } finally {
+            finishFGet()
+        }
+        await fTabA.locator('#acc-0-0').waitFor()
+        assert.equal(await fTabA.getByRole('button', { name: 'Coba Ulang Pencatatan' }).count(), 0)
+        await fTabA.close()
+
+        // Hardening G (P2 multi-UUID non-resurrection):
+        // Tab A holds legacy uuidA in sessionStorage while parked on /dashboard ->
+        // Tab B replays uuidA (200) AND submits follow-up 5 kg with uuidB (201) ->
+        // Tab A returns to shipment -> uuidA is cleaned from sessionStorage & NEVER resurrected to localStorage (0 retry, 0 extra POST)!
+        const gKey = 'inventory.poGrAction.pending.v1:create_po_gr:u101:c10:r22'
+        const gUuidA = 'a2a2a2a2-2222-4a2a-8a2a-a2a2a2a2a2a2'
+        const preGr22 = {
+            id: nextXtabGrId++,
+            grn_number: `GRN-XT-${nextXtabGrId}`,
+            company_id: 10,
+            purchase_order_shipment_id: 22,
+            client_request_id: gUuidA,
+            status: 'completed',
+            posting_status: 'posted',
+            items: [{ id: 1, details: [{ id: 1, quantity_accepted: '5.0000' }] }],
+        }
+        xtabByUuid.set(`10:${gUuidA}`, preGr22)
+        xtabGrs.set(22, [preGr22])
+        lotRemaining.set('10:22', 5)
+
+        const gTabA = await openXtab(101, 10, 22)
+        await gTabA.evaluate(({ k, uuid }) => {
+            const snap = JSON.stringify({
+                kind: 'create_po_gr',
+                userId: 101,
+                companyId: 10,
+                resourceId: 22,
+                savedAt: new Date().toISOString(),
+                payload: {
+                    client_request_id: uuid,
+                    receipt_date: '2026-11-27',
+                    items: [{ purchase_order_shipment_item_id: 72, details: [{ purchase_order_shipment_item_lot_id: 722, quantity_accepted: '5.0000', quantity_rejected: '0.0000' }] }],
+                },
+            })
+            sessionStorage.setItem(k, snap)
+            localStorage.setItem(k, snap)
+        }, { k: gKey, uuid: gUuidA })
+        await gTabA.evaluate(() => window.navigateTo({ name: 'user.dashboard' }))
+
+        const gTabB = await openXtab(101, 10, 22)
+        await gTabB.getByRole('button', { name: 'Coba Ulang Pencatatan' }).click()
+        await gTabB.getByRole('link', { name: /Buka Detail GRN-XT-/ }).waitFor()
+        await gTabB.locator('#acc-0-0').fill('5')
+        await gTabB.getByRole('button', { name: 'Simpan Goods Receipt PO' }).click()
+        await gTabB.waitForFunction(() => document.querySelector('#acc-0-0') === null || document.querySelector('#acc-0-0').value === '')
+        await gTabB.getByRole('link', { name: /Buka Detail GRN-XT-/ }).waitFor()
+        const s22PostsBeforeReturn = xtabPosts.filter((p) => p.sId === 22).length
+        assert.equal(s22PostsBeforeReturn, 2)
+
+        // Tab A returns to shipment #22 after UUID B confirmed -> MUST clean legacy uuidA & NEVER resurrect!
+        await gTabA.evaluate(() => window.navigateTo({ name: 'user.inventory.po-goods-receipts.record', params: { companyId: 10, shipmentId: 22 } }))
+        await gTabA.getByRole('heading', { name: 'Catat Penerimaan Barang PO' }).waitFor()
+        await gTabA.waitForFunction((k) => sessionStorage.getItem(k) === null && localStorage.getItem(k) === null, gKey)
+        assert.equal(await gTabA.getByRole('button', { name: 'Coba Ulang Pencatatan' }).count(), 0)
+        assert.equal(xtabPosts.filter((p) => p.sId === 22).length, 2, 'Tab A return must send 0 extra POST')
+        await gTabA.close()
+        await gTabB.close()
+
+        assert.deepEqual(xtabErrors, [])
+        await xtabCtx.close()
+        console.log(`PASS XTAB [${viewport.name} ${viewport.width}x${viewport.height}]`)
     }
 } finally {
     if (browser) await browser.close()

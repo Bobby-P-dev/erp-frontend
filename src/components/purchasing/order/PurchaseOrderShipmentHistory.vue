@@ -29,6 +29,9 @@ import {
 import {
     shipmentHasRemainingPhysical,
     summarizePoGoodsReceipt,
+    summarizePoGoodsReceiptQc,
+    summarizePurchaseOrderQcFromReceiptSummaries,
+    hasPositiveScaled,
 } from '../../../utils/poGoodsReceipt.js'
 import {
     computeReceiptStatus,
@@ -103,6 +106,24 @@ const poReceiptSummaryByPoItemId = computed(() => {
 
 const hasAnyReceiptSummary = computed(() => poReceiptSummaryByPoItemId.value.size > 0)
 
+const poQcSummaryByPoItemId = computed(() =>
+    summarizePurchaseOrderQcFromReceiptSummaries(props.receiptSummaries)
+)
+
+const hasAnyQcOrReleaseBreakdown = computed(() => {
+    for (const row of poQcSummaryByPoItemId.value.values()) {
+        if (
+            row.has_qc_activity
+            || hasPositiveScaled(row.qc_failed_quantity)
+            || hasPositiveScaled(row.quarantine_held_quantity)
+            || hasPositiveScaled(row.released_quantity)
+        ) {
+            return true
+        }
+    }
+    return false
+})
+
 const progressLines = computed(() => {
     const base = Array.isArray(summary.value?.lines) && summary.value.lines.length
         ? summary.value.lines
@@ -122,6 +143,7 @@ const progressLines = computed(() => {
 
     return base.map((line) => {
         const rec = poReceiptSummaryByPoItemId.value.get(Number(line.purchase_order_item_id)) || null
+        const qc = poQcSummaryByPoItemId.value.get(Number(line.purchase_order_item_id)) || null
         const poItemMatch = (props.po?.items || []).find((it) => Number(it.id) === Number(line.purchase_order_item_id))
         return {
             ...line,
@@ -129,6 +151,9 @@ const progressLines = computed(() => {
             accepted_quantity: rec?.accepted_quantity ?? (poItemMatch?.received_quantity != null ? String(poItemMatch.received_quantity) : null),
             rejected_quantity: rec?.rejected_quantity ?? null,
             po_fulfillment_remaining_quantity: rec?.remaining_quantity ?? null,
+            qc_failed_quantity: qc?.qc_failed_quantity ?? '0.0000',
+            quarantine_held_quantity: qc?.quarantine_held_quantity ?? '0.0000',
+            released_quantity: qc?.released_quantity ?? '0.0000',
         }
     })
 })
@@ -142,8 +167,17 @@ const progressColumns = computed(() => {
     if (hasAnyReceiptSummary.value) {
         cols.push(
             { key: 'physical', label: 'Fisik diperiksa', align: 'right', minWidth: '110px' },
-            { key: 'accepted', label: 'Diterima baik', align: 'right', minWidth: '110px' },
-            { key: 'rejected', label: 'Ditolak', align: 'right', minWidth: '95px' },
+            { key: 'accepted', label: 'Diterima baik (Progres PO)', align: 'right', minWidth: '125px' },
+            { key: 'rejected', label: 'Ditolak bongkar', align: 'right', minWidth: '110px' },
+        )
+        if (hasAnyQcOrReleaseBreakdown.value) {
+            cols.push(
+                { key: 'qc_failed', label: 'Gagal QC', align: 'right', minWidth: '95px' },
+                { key: 'quarantine', label: 'Karantina', align: 'right', minWidth: '95px' },
+                { key: 'released', label: 'Sudah dilepas', align: 'right', minWidth: '105px' },
+            )
+        }
+        cols.push(
             { key: 'po_remaining', label: 'Sisa PO', align: 'right', minWidth: '100px' },
         )
     } else {
@@ -234,11 +268,11 @@ function countShipmentLots(shipment) {
             </div>
 
             <p v-if="hasAnyReceiptSummary" class="text-xs text-slate-500">
-                Kuantitas ditolak mengurangi sisa fisik kiriman dan <strong>tidak menambah pemenuhan PO</strong>. Setiap baris ditampilkan dengan satuannya sendiri.
+                Progres pemenuhan PO dihitung backend dari kuantitas <strong>Diterima baik</strong> saat bongkar (GR aktif). Penolakan saat bongkar tidak menambah progres PO, sedangkan hasil <strong>Gagal QC</strong>, stok di <strong>Karantina</strong>, dan kuantitas <strong>Sudah dilepas</strong> ditampilkan terpisah sebagai informasi pasca-penerimaan.
             </p>
 
             <div class="hidden overflow-hidden rounded-xl border border-slate-200 sm:block">
-                <BaseTable :columns="progressColumns" :min-width="hasAnyReceiptSummary ? '820px' : '640px'" label="Progres pengiriman per material">
+                <BaseTable :columns="progressColumns" :min-width="hasAnyQcOrReleaseBreakdown ? '1080px' : (hasAnyReceiptSummary ? '820px' : '640px')" label="Progres pengiriman per material">
                     <tr v-for="line in progressLines" :key="line.purchase_order_item_id">
                         <td>
                             <p class="font-medium text-slate-900">{{ line.item_name }}</p>
@@ -279,6 +313,17 @@ function countShipmentLots(shipment) {
                             <td class="text-right tabular-nums whitespace-nowrap text-rose-700">
                                 {{ line.fulfillment_type === 'goods' && line.rejected_quantity != null ? formatStockQuantity(line.rejected_quantity, lineUnit(line)) : '—' }}
                             </td>
+                            <template v-if="hasAnyQcOrReleaseBreakdown">
+                                <td class="text-right tabular-nums whitespace-nowrap text-rose-700">
+                                    {{ line.fulfillment_type === 'goods' ? formatStockQuantity(line.qc_failed_quantity, lineUnit(line)) : '—' }}
+                                </td>
+                                <td class="text-right tabular-nums whitespace-nowrap text-amber-800">
+                                    {{ line.fulfillment_type === 'goods' ? formatStockQuantity(line.quarantine_held_quantity, lineUnit(line)) : '—' }}
+                                </td>
+                                <td class="text-right tabular-nums whitespace-nowrap font-semibold text-emerald-700">
+                                    {{ line.fulfillment_type === 'goods' ? formatStockQuantity(line.released_quantity, lineUnit(line)) : '—' }}
+                                </td>
+                            </template>
                             <td class="text-right tabular-nums whitespace-nowrap font-bold text-[#014BAA]">
                                 {{ line.fulfillment_type === 'goods' && line.po_fulfillment_remaining_quantity != null ? formatStockQuantity(line.po_fulfillment_remaining_quantity, lineUnit(line)) : '—' }}
                             </td>
@@ -342,9 +387,23 @@ function countShipmentLots(shipment) {
                                 <dd class="mt-0.5 font-semibold text-emerald-700 tabular-nums">{{ line.fulfillment_type === 'goods' && line.accepted_quantity != null ? formatStockQuantity(line.accepted_quantity, lineUnit(line)) : '—' }}</dd>
                             </div>
                             <div>
-                                <dt class="text-slate-500">Ditolak</dt>
+                                <dt class="text-slate-500">Ditolak bongkar</dt>
                                 <dd class="mt-0.5 font-semibold text-rose-700 tabular-nums">{{ line.fulfillment_type === 'goods' && line.rejected_quantity != null ? formatStockQuantity(line.rejected_quantity, lineUnit(line)) : '—' }}</dd>
                             </div>
+                            <template v-if="hasAnyQcOrReleaseBreakdown">
+                                <div>
+                                    <dt class="text-slate-500">Gagal QC</dt>
+                                    <dd class="mt-0.5 font-semibold text-rose-700 tabular-nums">{{ line.fulfillment_type === 'goods' ? formatStockQuantity(line.qc_failed_quantity, lineUnit(line)) : '—' }}</dd>
+                                </div>
+                                <div>
+                                    <dt class="text-slate-500">Karantina</dt>
+                                    <dd class="mt-0.5 font-semibold text-amber-800 tabular-nums">{{ line.fulfillment_type === 'goods' ? formatStockQuantity(line.quarantine_held_quantity, lineUnit(line)) : '—' }}</dd>
+                                </div>
+                                <div>
+                                    <dt class="text-slate-500">Sudah dilepas</dt>
+                                    <dd class="mt-0.5 font-semibold text-emerald-700 tabular-nums">{{ line.fulfillment_type === 'goods' ? formatStockQuantity(line.released_quantity, lineUnit(line)) : '—' }}</dd>
+                                </div>
+                            </template>
                             <div>
                                 <dt class="text-slate-500">Sisa PO</dt>
                                 <dd class="mt-0.5 font-bold text-[#014BAA] tabular-nums">{{ line.fulfillment_type === 'goods' && line.po_fulfillment_remaining_quantity != null ? formatStockQuantity(line.po_fulfillment_remaining_quantity, lineUnit(line)) : '—' }}</dd>
@@ -603,8 +662,14 @@ function countShipmentLots(shipment) {
                                         <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
                                             BC: {{ summarizePoGoodsReceipt(gr).assignedBcCount }}/{{ summarizePoGoodsReceipt(gr).totalDetails }}
                                         </span>
+                                        <span
+                                            v-if="summarizePoGoodsReceiptQc(gr).qcRequiredDetailsCount > 0 || summarizePoGoodsReceiptQc(gr).hasActiveQcDocuments"
+                                            class="rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
+                                        >
+                                            QC: {{ summarizePoGoodsReceiptQc(gr).qcPassedDetailsCount }} lulus · {{ summarizePoGoodsReceiptQc(gr).quarantineDetailsCount }} karantina
+                                        </span>
                                         <span class="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-[#014BAA]">
-                                            Pelepasan aktif: {{ summarizePoGoodsReceipt(gr).activeReleaseCount }}
+                                            Putaway / Pelepasan aktif: {{ summarizePoGoodsReceipt(gr).activeReleaseCount }}
                                         </span>
                                     </div>
                                     <p class="text-[11px] text-slate-500">Tanggal terima: {{ formatDate(gr.receipt_date) }}</p>
