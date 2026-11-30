@@ -1,21 +1,21 @@
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue'
-import { RouterLink } from 'vue-router'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import {
     FileCheck2,
-    Search,
     RefreshCw,
-    Loader2,
     AlertTriangle,
     Lock,
     Eye,
     Pencil,
     Building2,
-    CheckCircle2,
-    Clock,
 } from '@lucide/vue'
 import BaseBreadcrumb from '../../components/ui/BaseBreadcrumb.vue'
 import BaseButton from '../../components/ui/BaseButton.vue'
+import BaseTable from '../../components/ui/BaseTable.vue'
+import TableDocumentCell from '../../components/ui/TableDocumentCell.vue'
+import SearchInput from '../../components/ui/SearchInput.vue'
+import StatusBadge from '../../components/ui/StatusBadge.vue'
 import Pagination from '../../components/ui/Pagination.vue'
 import AssignCustomsDocumentModal from '../../components/inventory/AssignCustomsDocumentModal.vue'
 import { useAuthStore } from '../../stores/auth.js'
@@ -27,9 +27,48 @@ import {
 } from '../../services/poGoodsReceiptServices.js'
 import { extractApiError } from '../../services/stockInventoryServices.js'
 import { formatDetailQuantity, getCustomsStatusMeta, getQcRequirementMeta } from '../../utils/poGoodsReceipt.js'
+import {
+    parseEximQueueRouteQuery,
+    buildEximQueueRouteQuery,
+    buildPoGrDetailOriginQuery,
+} from '../../utils/poGoodsReceiptNavigation.js'
 import { formatDate } from '../../composables/useFormatter.js'
 
+const route = useRoute()
+const router = useRouter()
 const authStore = useAuthStore()
+
+const tableColumns = [
+    { key: 'doc', label: 'Dokumen (GR / PO)', minWidth: '220px' },
+    { key: 'material', label: 'Material & lot', minWidth: '220px' },
+    { key: 'accepted', label: 'Diterima baik', align: 'right', minWidth: '150px' },
+    { key: 'supplier_bc', label: 'BC referensi supplier', minWidth: '165px' },
+    { key: 'exim_bc', label: 'Status BC Exim', minWidth: '175px' },
+    { key: 'actions', label: 'Aksi', align: 'right', minWidth: '180px' },
+]
+
+function buildDetailLocation(receiptId) {
+    return {
+        name: 'user.inventory.po-goods-receipts.detail',
+        params: { companyId: companyId.value, receiptId },
+        query: buildPoGrDetailOriginQuery('exim-queue', {
+            companyId: companyId.value,
+            status: statusFilter.value,
+            search: searchQuery.value,
+            page: currentPage.value,
+        }),
+    }
+}
+
+function openReceiptDetail(receiptId) {
+    router.push(buildDetailLocation(receiptId))
+}
+
+function qcRequirementBadgeVariant(row) {
+    if (row.qc_required === true) return 'blue'
+    if (row.qc_required === null) return 'amber'
+    return 'slate'
+}
 
 const canAccess = computed(() => canReadCustomsQueue(authStore))
 const canAssign = computed(() => canAssignCustomsDocument(authStore))
@@ -44,15 +83,16 @@ const ownCompanyId = computed(() =>
     ?? ''
 )
 
+const initialRouteState = parseEximQueueRouteQuery(route.query)
 const companies = ref([])
 const companyId = ref('')
-const statusFilter = ref('pending') // pending | assigned | all
-const searchQuery = ref('')
-const currentPage = ref(1)
+const statusFilter = ref(initialRouteState.status) // pending | assigned | all
+const searchQuery = ref(initialRouteState.search)
+const currentPage = ref(initialRouteState.page)
 const perPage = ref(15)
 
 const rows = ref([])
-const meta = ref({ current_page: 1, last_page: 1, total: 0, per_page: 15 })
+const meta = ref({ current_page: initialRouteState.page, last_page: 1, total: 0, per_page: 15 })
 const loading = ref(false)
 const loadError = ref('')
 
@@ -61,6 +101,12 @@ const selectedDetail = ref(null)
 
 let queueRequestToken = 0
 let searchDebounceTimer = null
+let suppressSearchWatch = false
+
+onBeforeUnmount(() => {
+    clearTimeout(searchDebounceTimer)
+    queueRequestToken++
+})
 
 const statusTabs = [
     { id: 'pending', label: 'Menunggu BC (Pending)' },
@@ -68,7 +114,31 @@ const statusTabs = [
     { id: 'all', label: 'Semua' },
 ]
 
-async function initCompanies() {
+function normalizedQueryKey(query = {}) {
+    return Object.entries(query)
+        .filter(([, val]) => val !== undefined && val !== null && String(val) !== '')
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}=${String(v)}`)
+        .join('&')
+}
+
+function syncRouteQuery() {
+    if (route.name !== 'user.inventory.exim.customs-queue') return
+    const nextQuery = buildEximQueueRouteQuery(
+        {
+            companyId: companyId.value,
+            status: statusFilter.value,
+            search: searchQuery.value,
+            page: currentPage.value,
+        },
+        { isSuperAdmin: isSuperAdmin.value }
+    )
+    if (normalizedQueryKey(nextQuery) !== normalizedQueryKey(route.query)) {
+        router.replace({ name: 'user.inventory.exim.customs-queue', query: nextQuery }).catch(() => {})
+    }
+}
+
+async function initCompanies(preferredCompanyId = '') {
     if (isSuperAdmin.value) {
         try {
             const res = await searchCompanies('')
@@ -76,7 +146,12 @@ async function initCompanies() {
         } catch {
             companies.value = ownCompany.value ? [ownCompany.value] : []
         }
-        companyId.value = Number(ownCompanyId.value || companies.value[0]?.id || 0) || ''
+        const preferred = Number(preferredCompanyId || 0)
+        if (preferred && companies.value.some((c) => Number(c.id) === preferred)) {
+            companyId.value = preferred
+        } else {
+            companyId.value = Number(ownCompanyId.value || companies.value[0]?.id || 0) || ''
+        }
     } else {
         companyId.value = Number(ownCompanyId.value || 0) || ''
     }
@@ -122,11 +197,21 @@ function selectStatus(nextStatus) {
     if (statusFilter.value === nextStatus) return
     statusFilter.value = nextStatus
     currentPage.value = 1
+    syncRouteQuery()
+    fetchQueue(1)
+}
+
+function handleCompanyChange() {
+    bcModalOpen.value = false
+    selectedDetail.value = null
+    currentPage.value = 1
+    syncRouteQuery()
     fetchQueue(1)
 }
 
 function handlePageChange(nextPage) {
     currentPage.value = nextPage
+    syncRouteQuery()
     fetchQueue(nextPage)
 }
 
@@ -140,27 +225,28 @@ function handleConflictReload() {
 }
 
 watch(searchQuery, () => {
+    if (suppressSearchWatch) return
     clearTimeout(searchDebounceTimer)
     searchDebounceTimer = setTimeout(() => {
         currentPage.value = 1
+        syncRouteQuery()
         fetchQueue(1)
     }, 250)
 })
 
-watch(companyId, () => {
-    bcModalOpen.value = false
-    selectedDetail.value = null
-    currentPage.value = 1
-    fetchQueue(1)
-})
-
 watch(
-    () => authStore.user?.id,
+    () => [authStore.user?.id, authStore.user?.account_type, ownCompanyId.value],
     async () => {
         queueRequestToken++
+        clearTimeout(searchDebounceTimer)
         bcModalOpen.value = false
         selectedDetail.value = null
         rows.value = []
+        currentPage.value = 1
+        suppressSearchWatch = true
+        searchQuery.value = ''
+        statusFilter.value = 'pending'
+        suppressSearchWatch = false
         if (canAccess.value) {
             await initCompanies()
             if (companyId.value) fetchQueue(1)
@@ -170,250 +256,294 @@ watch(
 
 onMounted(async () => {
     if (!canAccess.value) return
-    await initCompanies()
+    await initCompanies(initialRouteState.companyId)
+    if (companyId.value) {
+        syncRouteQuery()
+        fetchQueue(currentPage.value)
+    }
 })
 </script>
 
 <template>
-    <div class="space-y-6">
+    <div class="inv-list flex min-w-0 flex-col gap-6">
         <BaseBreadcrumb />
 
         <div v-if="!canAccess" class="rounded-2xl border border-rose-200 bg-rose-50 p-8 text-center space-y-2">
-            <Lock class="mx-auto size-8 text-rose-600" />
-            <h1 class="text-base font-extrabold text-rose-900">Akses Antrean BC Exim Ditolak</h1>
+            <Lock class="mx-auto size-8 text-rose-600" aria-hidden="true" />
+            <h1 class="text-base font-semibold text-rose-900">Akses Antrean BC Exim Ditolak</h1>
             <p class="text-sm text-rose-700">Halaman ini hanya tersedia untuk pegawai internal dengan izin Exim atau Gudang yang sesuai.</p>
         </div>
 
         <template v-else>
-            <!-- Header -->
-            <section class="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-2xs flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+            <!-- Page Header (Aligned with PR/PO) -->
+            <div class="flex flex-col justify-between gap-4 py-1 lg:flex-row lg:items-center">
                 <div class="flex items-start gap-3">
-                    <span class="inline-flex size-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-[#014BAA] border border-blue-100">
-                        <FileCheck2 class="size-5" />
-                    </span>
+                    <div class="p-3 bg-blue-50 text-[#014BAA] rounded-xl shrink-0">
+                        <FileCheck2 class="w-5 h-5" aria-hidden="true" />
+                    </div>
                     <div>
-                        <h1 class="text-xl font-extrabold text-slate-900">Antrean & Penetapan Nomor BC Exim</h1>
-                        <p class="mt-0.5 text-xs text-slate-500">
-                            Tetapkan nomor BC per rincian material atau lot pada GR PO aktif (boleh sebelum atau sesudah inspeksi QC). Penetapan BC tidak menambah ketersediaan stok produksi; buka Detail GR untuk melihat posisi tahap QC lengkap.
+                        <h1 class="text-2xl font-semibold text-slate-900 tracking-tight">Antrean &amp; Penetapan Nomor BC Exim</h1>
+                        <p class="mt-1 text-sm text-slate-500">
+                            Tetapkan nomor BC per rincian material atau lot pada GR PO aktif (sebelum atau sesudah inspeksi QC). Penetapan BC tidak mengubah ketersediaan stok produksi.
                         </p>
                     </div>
                 </div>
 
-                <div class="flex flex-wrap items-center gap-2.5">
+                <div class="flex flex-wrap items-center gap-2.5 shrink-0">
                     <div v-if="isSuperAdmin && companies.length" class="flex items-center gap-2">
-                        <Building2 class="size-4 text-slate-400" />
+                        <Building2 class="size-4 text-slate-400 shrink-0" aria-hidden="true" />
                         <select
                             v-model="companyId"
                             aria-label="Pilih perusahaan"
-                            class="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800"
+                            @change="handleCompanyChange"
+                            class="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700 focus:outline-none focus:border-[#014BAA] focus:ring-2 focus:ring-blue-500/20"
                         >
                             <option v-for="c in companies" :key="c.id" :value="Number(c.id)">{{ c.name }}</option>
                         </select>
                     </div>
 
                     <BaseButton variant="secondary" size="sm" :disabled="loading" @click="fetchQueue(currentPage)">
-                        <RefreshCw class="size-4" :class="{ 'animate-spin': loading }" />
-                        <span>Muat Ulang</span>
+                        <RefreshCw class="size-4" :class="{ 'animate-spin': loading }" aria-hidden="true" />
+                        <span>Muat ulang</span>
                     </BaseButton>
                 </div>
-            </section>
+            </div>
 
-            <!-- Filter Tabs & Search -->
-            <section class="rounded-2xl border border-slate-200 bg-white shadow-2xs overflow-hidden">
-                <div class="flex flex-col gap-3 border-b border-slate-200 bg-slate-50/80 p-4 sm:flex-row sm:items-center sm:justify-between">
-                    <div class="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Filter status BC">
+            <!-- Unified Table Container (Aligned with PR/PO) -->
+            <section class="min-w-0 bg-white rounded-2xl border border-slate-200/80 flex flex-col overflow-hidden" aria-label="Daftar antrean BC Exim">
+                <!-- Status Tabs -->
+                <div class="border-b border-slate-100 px-5 pt-2">
+                    <div class="flex items-center gap-x-5 overflow-x-auto" role="tablist" aria-label="Filter status BC">
                         <button
                             v-for="tab in statusTabs"
                             :key="tab.id"
                             type="button"
                             role="tab"
                             :aria-selected="statusFilter === tab.id"
-                            class="rounded-xl px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer"
+                            class="shrink-0 border-b-2 py-3 text-sm transition-colors cursor-pointer whitespace-nowrap"
                             :class="statusFilter === tab.id
-                                ? 'bg-[#014BAA] text-white shadow-2xs'
-                                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'"
+                                ? 'border-[#014BAA] font-medium text-[#014BAA]'
+                                : 'border-transparent text-slate-500 hover:text-slate-800'"
                             @click="selectStatus(tab.id)"
                         >
                             {{ tab.label }}
                         </button>
                     </div>
+                </div>
 
-                    <div class="relative w-full sm:w-72">
-                        <Search class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" />
-                        <input
+                <!-- Search & Toolbar -->
+                <div class="p-5 border-b border-slate-100 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div class="w-full sm:max-w-md">
+                        <SearchInput
                             v-model="searchQuery"
-                            type="search"
-                            placeholder="Cari PO, kiriman, GRN, material, lot, BC…"
-                            class="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3 py-2 text-xs text-slate-900 focus:border-[#014BAA] focus:outline-none"
+                            label="Cari antrean BC Exim"
+                            placeholder="Cari PO, kiriman, GRN, material, lot, atau BC…"
+                            compact
+                            clearable
                         />
                     </div>
+
+                    <span class="text-xs text-slate-500 tabular-nums shrink-0" aria-live="polite">
+                        {{ meta.total ?? rows.length }} rincian sesuai filter
+                    </span>
                 </div>
 
-                <div v-if="loading" role="status" class="flex items-center justify-center gap-2 p-12 text-sm text-slate-500">
-                    <Loader2 class="size-5 animate-spin text-[#014BAA]" />
-                    <span>Memuat antrean BC Exim…</span>
-                </div>
+                <!-- Desktop BaseTable (lg+) -->
+                <div class="hidden lg:block inv-table min-w-0">
+                    <BaseTable :columns="tableColumns" min-width="1020px" label="Antrean penetapan nomor BC Exim" :busy="loading">
+                        <template v-if="loading">
+                            <tr v-for="n in 4" :key="`bc-skel-${n}`" class="border-b border-slate-100 last:border-b-0">
+                                <td><div class="erp-skeleton h-4 w-32 rounded" /><div class="erp-skeleton mt-2 h-3 w-28 rounded" /></td>
+                                <td><div class="erp-skeleton h-4 w-36 rounded" /><div class="erp-skeleton mt-2 h-3 w-24 rounded" /></td>
+                                <td><div class="erp-skeleton ml-auto h-4 w-20 rounded" /></td>
+                                <td><div class="erp-skeleton h-4 w-24 rounded" /></td>
+                                <td><div class="erp-skeleton h-6 w-28 rounded-full" /></td>
+                                <td><div class="ml-auto flex justify-end gap-1.5"><div class="erp-skeleton h-8 w-24 rounded-lg" /><div class="erp-skeleton h-8 w-8 rounded-lg" /></div></td>
+                            </tr>
+                        </template>
 
-                <div v-else-if="loadError" role="alert" class="p-6 text-sm text-rose-800 bg-rose-50 flex items-center gap-2">
-                    <AlertTriangle class="size-4 text-rose-600 shrink-0" />
-                    <span>{{ loadError }}</span>
-                </div>
+                        <tr v-else-if="loadError">
+                            <td colspan="6" class="py-12! text-center">
+                                <p role="alert" class="text-sm text-rose-700">{{ loadError }}</p>
+                                <BaseButton variant="secondary" size="sm" class="mt-3" @click="fetchQueue(currentPage)">Coba lagi</BaseButton>
+                            </td>
+                        </tr>
 
-                <div v-else-if="rows.length === 0" class="p-10 text-center text-sm text-slate-500">
-                    Tidak ada rincian penerimaan PO yang sesuai dengan filter saat ini.
-                </div>
+                        <tr v-else-if="rows.length === 0">
+                            <td colspan="6" class="py-14! text-center">
+                                <div class="flex flex-col items-center justify-center max-w-sm mx-auto text-slate-400 space-y-2">
+                                    <div class="p-3 bg-slate-100 rounded-xl border border-slate-200/80">
+                                        <FileCheck2 class="w-6 h-6 text-slate-400" aria-hidden="true" />
+                                    </div>
+                                    <p class="text-sm font-semibold text-slate-700">Tidak ada rincian penerimaan PO</p>
+                                    <p class="text-xs text-slate-500">Ubah filter status BC atau kata kunci pencarian.</p>
+                                </div>
+                            </td>
+                        </tr>
 
-                <template v-else>
-                    <!-- Desktop Table -->
-                    <div class="hidden overflow-x-auto lg:block">
-                        <table class="w-full text-left text-xs">
-                            <thead class="border-b border-slate-200 bg-slate-50/70 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                                <tr>
-                                    <th class="px-4 py-3">Dokumen (PO / Kiriman / GR)</th>
-                                    <th class="px-4 py-3">Material & Lot</th>
-                                    <th class="px-4 py-3 text-right">Diterima Baik</th>
-                                    <th class="px-4 py-3">BC Referensi Supplier</th>
-                                    <th class="px-4 py-3">BC Exim</th>
-                                    <th class="px-4 py-3 text-right">Aksi</th>
-                                </tr>
-                            </thead>
-                            <tbody class="divide-y divide-slate-100">
-                                <tr v-for="row in rows" :key="row.id" class="hover:bg-slate-50/70">
-                                    <td class="px-4 py-3.5 align-top space-y-0.5">
-                                        <p class="font-mono font-bold text-slate-900">{{ row.grn_number }}</p>
-                                        <p class="text-[11px] text-slate-600">
-                                            PO <span class="font-mono font-semibold">{{ row.po_number }}</span>
-                                            · Kiriman <span class="font-mono">{{ row.shipment_number }}</span>
-                                        </p>
-                                        <p class="text-[11px] text-slate-400">{{ formatDate(row.receipt_date) }}</p>
-                                    </td>
-                                    <td class="px-4 py-3.5 align-top space-y-1">
-                                        <p class="font-semibold text-slate-900">{{ row.item_description }}</p>
-                                        <div class="flex flex-wrap items-center gap-1.5">
-                                            <span v-if="row.lot_number" class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-700">
-                                                Lot {{ row.lot_number }}
-                                            </span>
-                                            <span v-if="!row.is_stock_tracked" class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                                                Non-Stok
-                                            </span>
+                        <template v-else>
+                            <tr v-for="row in rows" :key="row.id">
+                                <td>
+                                    <TableDocumentCell
+                                        :number="row.grn_number"
+                                        :description="`PO ${row.po_number} · ${row.shipment_number}`"
+                                        :kind="formatDate(row.receipt_date)"
+                                        @open="openReceiptDetail(row.goods_receipt_id)"
+                                    />
+                                </td>
+                                <td>
+                                    <p class="font-medium text-slate-900">{{ row.item_description }}</p>
+                                    <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                        <span v-if="row.lot_number" class="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs font-medium text-slate-700">
+                                            Lot {{ row.lot_number }}
+                                        </span>
+                                        <StatusBadge v-if="!row.is_stock_tracked" variant="slate" label="Non-Stok" size="sm" :dot="false" />
+                                        <StatusBadge
+                                            v-else-if="row.qc_required !== undefined || row.qc_requirement_status"
+                                            :variant="qcRequirementBadgeVariant(row)"
+                                            :label="`QC: ${getQcRequirementMeta(row).label}`"
+                                            size="sm"
+                                            :dot="false"
+                                        />
+                                    </div>
+                                </td>
+                                <td class="text-right whitespace-nowrap">
+                                    <p class="font-medium tabular-nums text-slate-900">
+                                        {{ formatDetailQuantity(row.quantity_accepted, row.unit_code, row.unit_name) }}
+                                    </p>
+                                    <p v-if="row.is_stock_tracked" class="mt-1 text-xs tabular-nums text-slate-500">
+                                        Tertahan: {{ formatDetailQuantity(row.quantity_held, row.unit_code, row.unit_name) }}
+                                    </p>
+                                </td>
+                                <td class="whitespace-nowrap">
+                                    <span
+                                        v-if="row.supplier_customs_document_number"
+                                        class="font-mono text-xs font-medium text-slate-700"
+                                    >
+                                        {{ row.supplier_customs_document_number }}
+                                    </span>
+                                    <span v-else class="text-slate-400">—</span>
+                                </td>
+                                <td>
+                                    <div class="flex flex-col items-start gap-1">
+                                        <StatusBadge
+                                            :variant="row.customs_status === 'assigned' ? 'emerald' : 'amber'"
+                                            :label="row.customs_document_number || getCustomsStatusMeta(row.customs_status).label"
+                                            size="sm"
+                                            :dot="false"
+                                        />
+                                        <span class="font-mono text-xs text-slate-400">v{{ row.version || 1 }}</span>
+                                    </div>
+                                </td>
+                                <td>
+                                    <div class="flex items-center justify-end gap-1.5 whitespace-nowrap">
+                                        <template v-if="canAssign">
+                                            <BaseButton
+                                                v-if="row.can_edit_customs"
+                                                :variant="row.customs_status === 'assigned' ? 'secondary' : 'primary'"
+                                                size="sm"
+                                                @click="openAssignModal(row)"
+                                            >
+                                                <Pencil class="size-3.5" aria-hidden="true" />
+                                                <span>{{ row.customs_status === 'assigned' ? 'Koreksi BC' : 'Tetapkan BC' }}</span>
+                                            </BaseButton>
                                             <span
-                                                v-else-if="row.qc_required !== undefined || row.qc_requirement_status"
-                                                class="rounded border px-1.5 py-0.5 text-[10px] font-semibold"
-                                                :class="row.qc_required === true
-                                                    ? 'border-blue-200 bg-blue-50 text-[#014BAA]'
-                                                    : row.qc_required === null
-                                                        ? 'border-amber-200 bg-amber-50 text-amber-800'
-                                                        : 'border-slate-200 bg-slate-100 text-slate-600'"
+                                                v-else
+                                                class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-500"
                                             >
-                                                QC: {{ getQcRequirementMeta(row).label }}
+                                                <Lock class="size-3.5" aria-hidden="true" />
+                                                Terkunci
                                             </span>
-                                        </div>
-                                    </td>
-                                    <td class="px-4 py-3.5 align-top text-right tabular-nums">
-                                        <p class="font-bold text-slate-900">{{ formatDetailQuantity(row.quantity_accepted, row.unit_code, row.unit_name) }}</p>
-                                        <p v-if="row.is_stock_tracked" class="text-[11px] text-slate-500">
-                                            Tertahan: {{ formatDetailQuantity(row.quantity_held, row.unit_code, row.unit_name) }}
-                                        </p>
-                                    </td>
-                                    <td class="px-4 py-3.5 align-top">
-                                        <span
-                                            v-if="row.supplier_customs_document_number"
-                                            class="inline-flex rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700"
+                                        </template>
+                                        <RouterLink
+                                            :to="buildDetailLocation(row.goods_receipt_id)"
+                                            :aria-label="`Lihat detail ${row.grn_number}`"
+                                            title="Buka Detail GR"
+                                            class="p-2 text-slate-600 hover:text-[#014BAA] hover:bg-blue-50 rounded-lg transition-colors"
                                         >
-                                            {{ row.supplier_customs_document_number }}
-                                        </span>
-                                        <span v-else class="text-slate-400">—</span>
-                                    </td>
-                                    <td class="px-4 py-3.5 align-top space-y-1">
-                                        <span
-                                            class="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold"
-                                            :class="row.customs_status === 'assigned'
-                                                ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                                                : 'border-amber-200 bg-amber-50 text-amber-800'"
-                                        >
-                                            <CheckCircle2 v-if="row.customs_status === 'assigned'" class="size-3" />
-                                            <Clock v-else class="size-3" />
-                                            {{ row.customs_document_number || getCustomsStatusMeta(row.customs_status).label }}
-                                        </span>
-                                        <p class="font-mono text-[10px] text-slate-400">v{{ row.version || 1 }}</p>
-                                    </td>
-                                    <td class="px-4 py-3.5 align-top text-right">
-                                        <div class="flex items-center justify-end gap-2">
-                                            <RouterLink
-                                                :to="{ name: 'user.inventory.po-goods-receipts.detail', params: { companyId, receiptId: row.goods_receipt_id } }"
-                                                class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                                            >
-                                                <Eye class="size-3.5" />
-                                                GR
-                                            </RouterLink>
-                                            <template v-if="canAssign">
-                                                <BaseButton
-                                                    v-if="row.can_edit_customs"
-                                                    :variant="row.customs_status === 'assigned' ? 'secondary' : 'primary'"
-                                                    size="sm"
-                                                    @click="openAssignModal(row)"
-                                                >
-                                                    <Pencil class="size-3.5" />
-                                                    <span>{{ row.customs_status === 'assigned' ? 'Koreksi BC' : 'Tetapkan BC' }}</span>
-                                                </BaseButton>
-                                                <span
-                                                    v-else
-                                                    class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-500"
-                                                >
-                                                    <Lock class="size-3" />
-                                                    Terkunci
-                                                </span>
-                                            </template>
-                                        </div>
-                                    </td>
-                                </tr>
-                            </tbody>
-                        </table>
+                                            <Eye class="size-4" aria-hidden="true" />
+                                        </RouterLink>
+                                    </div>
+                                </td>
+                            </tr>
+                        </template>
+                    </BaseTable>
+                </div>
+
+                <!-- Mobile State & Cards (< lg) -->
+                <div class="lg:hidden">
+                    <div v-if="loading" role="status" class="p-10 text-center text-sm text-slate-500">
+                        Memuat antrean BC Exim…
                     </div>
 
-                    <!-- Mobile Cards (< lg) -->
-                    <div class="divide-y divide-slate-200 lg:hidden">
-                        <article v-for="row in rows" :key="row.id" class="p-4 space-y-3 text-xs">
+                    <div v-else-if="loadError" role="alert" class="p-6 text-center space-y-3">
+                        <p class="text-sm text-rose-700 flex items-center justify-center gap-2">
+                            <AlertTriangle class="size-4 shrink-0" aria-hidden="true" />
+                            <span>{{ loadError }}</span>
+                        </p>
+                        <BaseButton variant="secondary" size="sm" @click="fetchQueue(currentPage)">Coba lagi</BaseButton>
+                    </div>
+
+                    <div v-else-if="rows.length === 0" class="p-10 text-center text-sm text-slate-500">
+                        Tidak ada rincian penerimaan PO yang sesuai dengan filter saat ini.
+                    </div>
+
+                    <div v-else class="divide-y divide-slate-100">
+                        <article v-for="row in rows" :key="row.id" class="p-4 space-y-3">
                             <div class="flex items-start justify-between gap-2">
-                                <div class="min-w-0">
-                                    <p class="font-mono font-bold text-slate-900">{{ row.grn_number }}</p>
-                                    <p class="text-[11px] text-slate-500">
-                                        PO {{ row.po_number }} · {{ row.shipment_number }}
+                                <TableDocumentCell
+                                    :number="row.grn_number"
+                                    :description="`PO ${row.po_number} · ${row.shipment_number}`"
+                                    :kind="formatDate(row.receipt_date)"
+                                    @open="openReceiptDetail(row.goods_receipt_id)"
+                                />
+                                <StatusBadge
+                                    :variant="row.customs_status === 'assigned' ? 'emerald' : 'amber'"
+                                    :label="row.customs_document_number || getCustomsStatusMeta(row.customs_status).label"
+                                    size="sm"
+                                    :dot="false"
+                                    class="shrink-0"
+                                />
+                            </div>
+
+                            <div class="space-y-1">
+                                <p class="text-sm font-medium text-slate-900">{{ row.item_description }}</p>
+                                <div class="flex flex-wrap items-center gap-1.5">
+                                    <p v-if="row.lot_number" class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">
+                                        Lot {{ row.lot_number }}
                                     </p>
+                                    <StatusBadge
+                                        v-if="row.is_stock_tracked && (row.qc_required !== undefined || row.qc_requirement_status)"
+                                        :variant="qcRequirementBadgeVariant(row)"
+                                        :label="`QC: ${getQcRequirementMeta(row).label}`"
+                                        size="sm"
+                                        :dot="false"
+                                    />
                                 </div>
-                                <span
-                                    class="shrink-0 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold"
-                                    :class="row.customs_status === 'assigned'
-                                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                                        : 'border-amber-200 bg-amber-50 text-amber-800'"
-                                >
-                                    {{ row.customs_document_number || getCustomsStatusMeta(row.customs_status).label }}
-                                </span>
                             </div>
 
-                            <div>
-                                <p class="font-semibold text-slate-900">{{ row.item_description }}</p>
-                                <p v-if="row.lot_number" class="font-mono text-[11px] text-slate-600">Lot {{ row.lot_number }}</p>
-                            </div>
-
-                            <dl class="grid grid-cols-2 gap-2 rounded-lg bg-slate-50 p-2.5">
+                            <dl class="grid grid-cols-2 gap-3 rounded-xl bg-slate-50 p-3 text-xs">
                                 <div>
                                     <dt class="text-slate-500">Diterima baik</dt>
-                                    <dd class="font-bold text-slate-900 tabular-nums">{{ formatDetailQuantity(row.quantity_accepted, row.unit_code, row.unit_name) }}</dd>
+                                    <dd class="mt-0.5 font-medium text-slate-900 tabular-nums">
+                                        {{ formatDetailQuantity(row.quantity_accepted, row.unit_code, row.unit_name) }}
+                                    </dd>
                                 </div>
                                 <div>
                                     <dt class="text-slate-500">BC Ref. Supplier</dt>
-                                    <dd class="font-mono font-semibold text-slate-700 break-all">{{ row.supplier_customs_document_number || '—' }}</dd>
+                                    <dd class="mt-0.5 font-mono font-medium text-slate-700 break-all">
+                                        {{ row.supplier_customs_document_number || '—' }}
+                                    </dd>
                                 </div>
                             </dl>
 
                             <div class="flex flex-wrap items-center justify-end gap-2">
                                 <RouterLink
-                                    :to="{ name: 'user.inventory.po-goods-receipts.detail', params: { companyId, receiptId: row.goods_receipt_id } }"
-                                    class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700"
+                                    :to="buildDetailLocation(row.goods_receipt_id)"
+                                    class="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                                 >
-                                    <Eye class="size-3.5" />
-                                    Detail GR
+                                    <Eye class="size-3.5" aria-hidden="true" />
+                                    <span>Detail GR</span>
                                 </RouterLink>
                                 <template v-if="canAssign">
                                     <BaseButton
@@ -424,24 +554,22 @@ onMounted(async () => {
                                     >
                                         {{ row.customs_status === 'assigned' ? 'Koreksi BC' : 'Tetapkan BC' }}
                                     </BaseButton>
-                                    <span v-else class="inline-flex items-center gap-1 text-[11px] text-slate-500">
-                                        <Lock class="size-3" /> Terkunci (sudah dilepas)
+                                    <span v-else class="inline-flex items-center gap-1 text-xs text-slate-500">
+                                        <Lock class="size-3.5" aria-hidden="true" /> Terkunci (sudah dilepas)
                                     </span>
                                 </template>
                             </div>
                         </article>
                     </div>
+                </div>
 
-                    <div v-if="meta.last_page > 1" class="border-t border-slate-200 px-4 py-3">
-                        <Pagination
-                            :current-page="meta.current_page"
-                            :last-page="meta.last_page"
-                            :total="meta.total"
-                            :per-page="meta.per_page"
-                            @page-change="handlePageChange"
-                        />
-                    </div>
-                </template>
+                <!-- Pagination (Fixed: pass :pagination="meta") -->
+                <div v-if="!loading && !loadError && meta.total > 0" class="border-t border-slate-200/80 bg-slate-50/40">
+                    <Pagination
+                        :pagination="meta"
+                        @change-page="handlePageChange"
+                    />
+                </div>
             </section>
 
             <AssignCustomsDocumentModal
@@ -454,3 +582,13 @@ onMounted(async () => {
         </template>
     </div>
 </template>
+
+<style scoped>
+.inv-list button:focus-visible, .inv-list a:focus-visible, .inv-list select:focus-visible, .inv-list input:focus-visible {
+    outline: 2px solid #014baa;
+    outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+    .inv-list :deep(*) { transition: none !important; }
+}
+</style>

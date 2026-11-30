@@ -140,48 +140,48 @@ onMounted(async () => {
 </script>
 
 <template>
-    <div class="space-y-6">
+    <div class="inv-list flex min-w-0 flex-col gap-6">
         <BaseBreadcrumb />
 
         <div v-if="!canAccess" class="bg-rose-50 border border-rose-200 rounded-2xl p-8 text-center space-y-2">
             <Lock class="w-8 h-8 text-rose-600 mx-auto" />
-            <h1 class="text-base font-extrabold text-rose-900">Akses Workspace Stok Ditolak</h1>
+            <h1 class="text-base font-semibold text-rose-900">Akses Workspace Stok Ditolak</h1>
             <p class="text-sm text-rose-700">
                 Halaman ini hanya tersedia untuk pegawai internal dengan izin baca atau kelola master gudang.
             </p>
         </div>
 
         <template v-else>
-            <!-- Header & Actions -->
-            <div class="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                <div class="flex items-start gap-3">
-                    <span class="inline-flex items-center justify-center p-2.5 rounded-xl bg-blue-50 text-blue-600 border border-blue-100 shrink-0">
-                        <Warehouse class="w-5 h-5" />
-                    </span>
+            <!-- Page Header -->
+            <div class="flex flex-col justify-between gap-4 py-1 lg:flex-row lg:items-center">
+                <div class="flex items-start gap-4">
+                    <div class="p-3 bg-blue-50 text-[#014BAA] rounded-xl shrink-0">
+                        <Warehouse class="w-6 h-6" />
+                    </div>
                     <div>
-                        <h1 class="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
+                        <h1 class="text-2xl font-semibold text-slate-900 tracking-tight">
                             Stok Gudang
                         </h1>
-                        <p class="text-xs sm:text-sm text-slate-500 mt-0.5">
+                        <p class="text-sm text-slate-500 mt-1">
                             Pantau saldo fisik, riwayat ledger mutasi, saldo awal hitung fisik, dan transfer antar lokasi dalam satu gudang.
                         </p>
                     </div>
                 </div>
 
-                <div class="flex flex-wrap items-center gap-2.5">
+                <div class="flex flex-wrap items-center gap-2.5 self-start lg:self-auto">
                     <RouterLink
                         v-if="canManageOpeningBalance && companyId"
                         :to="{ name: 'user.inventory.stock.opening-balances.create', query: { company_id: companyId } }"
-                        class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white text-slate-800 hover:bg-slate-50 border border-slate-300 text-xs sm:text-sm font-bold shadow-2xs transition-colors"
+                        class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white text-slate-700 hover:bg-slate-50 border border-slate-200 text-sm font-medium transition-colors"
                     >
-                        <Plus class="w-4 h-4 text-blue-600" />
+                        <Plus class="w-4 h-4 text-[#014BAA]" />
                         <span>Buat Saldo Awal</span>
                     </RouterLink>
 
                     <RouterLink
                         v-if="canPostTransfer && companyId"
                         :to="{ name: 'user.inventory.stock.transfers.create', query: { company_id: companyId } }"
-                        class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow-xs transition-colors"
+                        class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#014BAA] hover:bg-[#013C89] text-white text-sm font-medium transition-colors"
                     >
                         <ArrowLeftRight class="w-4 h-4" />
                         <span>Transfer Stok</span>
@@ -189,45 +189,7 @@ onMounted(async () => {
                 </div>
             </div>
 
-            <!-- Company Context Bar & Tabs -->
-            <div class="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-2xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-                <nav class="flex items-center gap-1.5 overflow-x-auto pb-1 md:pb-0" aria-label="Tab Workspace Stok">
-                    <button
-                        v-for="tab in tabs"
-                        :key="tab.id"
-                        type="button"
-                        @click="selectTab(tab.id)"
-                        class="px-4 py-2 rounded-xl text-xs sm:text-sm font-bold whitespace-nowrap transition-colors cursor-pointer border"
-                        :class="activeTab === tab.id
-                            ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'"
-                    >
-                        {{ tab.label }}
-                    </button>
-                </nav>
-
-                <div class="flex items-center gap-2.5 shrink-0">
-                    <Building2 class="w-4 h-4 text-slate-400 shrink-0" />
-                    <template v-if="isSuperAdmin && companies.length > 0">
-                        <label for="stock-company-select" class="sr-only">Pilih Perusahaan</label>
-                        <select
-                            id="stock-company-select"
-                            v-model="companyId"
-                            @change="handleCompanyChange"
-                            class="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm font-semibold text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-                        >
-                            <option v-for="c in companies" :key="c.id" :value="Number(c.id)">
-                                {{ c.code }} — {{ c.name }}
-                            </option>
-                        </select>
-                    </template>
-                    <span v-else class="text-xs sm:text-sm font-bold text-slate-800">
-                        {{ selectedCompanyName }}
-                    </span>
-                </div>
-            </div>
-
-            <div v-if="headerError" class="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 flex items-center gap-2">
+            <div v-if="headerError" class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex items-center gap-2.5">
                 <AlertCircle class="w-4 h-4 shrink-0 text-rose-600" />
                 <span>{{ headerError }}</span>
             </div>
@@ -236,7 +198,48 @@ onMounted(async () => {
                 Data perusahaan pada profil karyawan belum tersedia. Hubungi administrator untuk penugasan perusahaan.
             </div>
 
-            <template v-else>
+            <!-- Unified Workspace Card -->
+            <div v-else class="min-w-0 bg-white rounded-2xl border border-slate-200/80 flex flex-col overflow-hidden">
+                <!-- Tabs & Company Context Bar -->
+                <div class="border-b border-slate-100 px-5 pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <nav class="flex items-center gap-6 overflow-x-auto" role="tablist" aria-label="Tab Workspace Stok">
+                        <button
+                            v-for="tab in tabs"
+                            :key="tab.id"
+                            type="button"
+                            role="tab"
+                            :aria-selected="activeTab === tab.id"
+                            @click="selectTab(tab.id)"
+                            class="whitespace-nowrap border-b-2 py-3 text-sm transition-colors cursor-pointer"
+                            :class="activeTab === tab.id
+                                ? 'border-[#014BAA] font-medium text-[#014BAA]'
+                                : 'border-transparent text-slate-500 hover:text-slate-800'"
+                        >
+                            {{ tab.label }}
+                        </button>
+                    </nav>
+
+                    <div class="flex items-center gap-2 pb-2.5 sm:pb-0 shrink-0">
+                        <Building2 class="w-4 h-4 text-slate-400 shrink-0" />
+                        <template v-if="isSuperAdmin && companies.length > 0">
+                            <label for="stock-company-select" class="sr-only">Pilih Perusahaan</label>
+                            <select
+                                id="stock-company-select"
+                                v-model="companyId"
+                                @change="handleCompanyChange"
+                                class="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-700 focus:border-[#014BAA] focus:outline-none focus:ring-2 focus:ring-[#014BAA]/10"
+                            >
+                                <option v-for="c in companies" :key="c.id" :value="Number(c.id)">
+                                    {{ c.code }} — {{ c.name }}
+                                </option>
+                            </select>
+                        </template>
+                        <span v-else class="text-sm font-medium text-slate-700">
+                            {{ selectedCompanyName }}
+                        </span>
+                    </div>
+                </div>
+
                 <StockBalanceTab
                     v-if="activeTab === 'balances'"
                     :company-id="companyId"
@@ -259,7 +262,14 @@ onMounted(async () => {
                     :refresh-key="refreshKey"
                     @mutated="refreshKey++"
                 />
-            </template>
+            </div>
         </template>
     </div>
 </template>
+
+<style scoped>
+.inv-list :is(a, button, select, input):focus-visible {
+    outline: 2px solid #014baa;
+    outline-offset: 2px;
+}
+</style>

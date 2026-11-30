@@ -14,6 +14,7 @@ import PoGoodsReceiptCreateView from '/src/views/inventory/PoGoodsReceiptCreateV
 import PoGoodsReceiptDetailView from '/src/views/inventory/PoGoodsReceiptDetailView.vue'
 import EximCustomsQueueView from '/src/views/inventory/EximCustomsQueueView.vue'
 import GoodsReceiptListView from '/src/views/inventory/GoodsReceiptListView.vue'
+import InventoryHomeView from '/src/views/inventory/InventoryHomeView.vue'
 import Feedback from '/src/components/ui/GlobalAlertDialog.vue'
 import { Toaster } from '/src/components/ui/sonner/index.js'
 import { useAuthStore } from '/src/stores/auth.js'
@@ -31,12 +32,15 @@ const router = createRouter({
         { path: '/purchasing/orders', name: 'user.purchasing.orders', component: placeholder('PO List') },
         { path: '/purchasing/orders/:id', name: 'user.purchasing.orders.detail', component: PurchaseOrderDetailView },
         { path: '/purchasing/rfqs/:id', name: 'user.purchasing.rfq.detail', component: placeholder('RFQ') },
+        { path: '/inventory', name: 'user.inventory', component: InventoryHomeView },
         { path: '/inventory/goods-receipts', name: 'user.inventory.goods-receipts', component: GoodsReceiptListView },
         { path: '/inventory/goods-receipts/:id', name: 'user.inventory.goods-receipts.detail', component: placeholder('Direct GR Detail') },
         { path: '/inventory/stock', name: 'user.inventory.stock', component: placeholder('Stock Workspace') },
+        { path: '/inventory/stock/transfers/create', name: 'user.inventory.stock.transfers.create', component: placeholder('Stock Transfer') },
         { path: '/inventory/companies/:companyId/shipments/:shipmentId/record-receipt', name: 'user.inventory.po-goods-receipts.record', component: PoGoodsReceiptCreateView },
         { path: '/inventory/companies/:companyId/goods-receipts/:receiptId', name: 'user.inventory.po-goods-receipts.detail', component: PoGoodsReceiptDetailView },
         { path: '/inventory/exim/customs-queue', name: 'user.inventory.exim.customs-queue', component: EximCustomsQueueView },
+        { path: '/inventory/qc/queue', name: 'user.inventory.qc.queue', component: placeholder('QC Queue') },
     ],
 })
 
@@ -1107,12 +1111,16 @@ try {
         await page.evaluate(() => window.navigateTo({ name: 'user.inventory.po-goods-receipts.detail', params: { companyId: 10, receiptId: 91 } }))
         await page.getByText('BC terkunci (sudah dilepas)').first().waitFor()
 
-        // 5. Direct Purchase & BAST regression check on GoodsReceiptListView
+        // 5. Inventory Home hub + Direct Purchase & BAST regression check on GoodsReceiptListView
+        await page.evaluate(() => window.navigateTo({ name: 'user.inventory' }))
+        await page.getByRole('heading', { name: 'Gudang & Persediaan' }).waitFor()
+        await page.locator('[data-menu="customsQueue"]').waitFor()
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `${viewport.name}: Inventory home overflow`)
+
         await page.evaluate(() => window.navigateTo({ name: 'user.inventory.goods-receipts' }))
         await page.locator('text=GRN-DP-0501 >> visible=true').first().waitFor()
         await page.getByRole('button', { name: 'Serah Terima Borongan (BAST)' }).waitFor()
         await page.getByRole('button', { name: 'Catat Penerimaan Barang Baru' }).waitFor()
-        await page.getByRole('link', { name: 'Antrean BC Exim' }).waitFor()
 
         assert.deepEqual(pageErrors, [], `${viewport.name}: unexpected page errors: ${pageErrors.join('; ')}`)
         console.log(`PASS [${viewport.name} ${viewport.width}x${viewport.height}]`)

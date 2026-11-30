@@ -16,6 +16,7 @@ import {
     Pencil,
     ClipboardCheck,
     ShieldCheck,
+    FileText,
 } from '@lucide/vue'
 import BaseBreadcrumb from '../../components/ui/BaseBreadcrumb.vue'
 import BaseButton from '../../components/ui/BaseButton.vue'
@@ -59,6 +60,10 @@ import {
     formatDetailQuantity,
     reconcileReceiptPendingReversals,
 } from '../../utils/poGoodsReceipt.js'
+import {
+    canReadPurchaseOrderDetail,
+    resolvePoGrBackTarget,
+} from '../../utils/poGoodsReceiptNavigation.js'
 import { showToast } from '../../utils/swal.js'
 
 const route = useRoute()
@@ -73,6 +78,18 @@ const canAssignBc = computed(() => canAssignCustomsDocument(authStore))
 const canRelease = computed(() => canReleasePoGoodsReceiptStock(authStore))
 const canReverse = computed(() => canReversePoGoodsReceipt(authStore))
 const canViewQcQueue = computed(() => canReadQcQueue(authStore))
+const canViewPo = computed(() => canReadPurchaseOrderDetail(authStore))
+const backTarget = computed(() =>
+    resolvePoGrBackTarget({
+        routeQuery: route.query,
+        receipt: receipt.value,
+        authStore,
+        fallbackCompanyId: companyId.value,
+    })
+)
+function goBack() {
+    router.push(backTarget.value)
+}
 const canStage = computed(() => canStageQc(authStore))
 const canInspect = computed(() => canInspectQc(authStore))
 const canVerifyQc = computed(() => canVerifyQcRequirement(authStore))
@@ -339,11 +356,19 @@ watch(
                     <button
                         type="button"
                         class="inline-flex items-center gap-2 text-sm font-semibold text-slate-600 hover:text-[#014BAA] cursor-pointer"
-                        @click="receipt?.purchase_order_id ? router.push({ name: 'user.purchasing.orders.detail', params: { id: receipt.purchase_order_id }, query: { tab: 'delivery' } }) : router.back()"
+                        @click="goBack"
                     >
                         <ArrowLeft class="size-4" />
                         <span>Kembali</span>
                     </button>
+                    <RouterLink
+                        v-if="canViewPo && receipt?.purchase_order_id"
+                        :to="{ name: 'user.purchasing.orders.detail', params: { id: receipt.purchase_order_id }, query: { tab: 'delivery' } }"
+                        class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:text-[#014BAA] hover:border-blue-200 hover:bg-blue-50 transition-colors"
+                    >
+                        <FileText class="size-3.5" aria-hidden="true" />
+                        <span>Lihat PO</span>
+                    </RouterLink>
                     <RouterLink
                         v-if="canViewQcQueue"
                         :to="{ name: 'user.inventory.qc.queue' }"
@@ -400,12 +425,15 @@ watch(
                                 <p class="mt-1 text-xs text-slate-500">
                                     PO
                                     <RouterLink
-                                        v-if="receipt.purchase_order_id"
+                                        v-if="canViewPo && receipt.purchase_order_id"
                                         :to="{ name: 'user.purchasing.orders.detail', params: { id: receipt.purchase_order_id }, query: { tab: 'delivery' } }"
                                         class="font-mono font-bold text-[#014BAA] hover:underline"
                                     >
                                         {{ receipt.po_number || `#${receipt.purchase_order_id}` }}
                                     </RouterLink>
+                                    <span v-else class="font-mono font-semibold text-slate-800">
+                                        {{ receipt.po_number || `#${receipt.purchase_order_id}` }}
+                                    </span>
                                     · Kiriman <span class="font-mono font-semibold text-slate-800">{{ receipt.shipment_number || `#${receipt.purchase_order_shipment_id}` }}</span>
                                     · Tanggal terima {{ formatDate(receipt.receipt_date) }}
                                 </p>

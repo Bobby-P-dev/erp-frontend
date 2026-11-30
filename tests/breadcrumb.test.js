@@ -47,8 +47,11 @@ const ROUTE_BREADCRUMBS = {
         { label: 'Permohonan Pembayaran', to: { name: 'user.finance.payment-requests' } },
         { label: 'Riwayat Kas Keluar' }
     ],
+    'user.inventory': [
+        { label: 'Gudang & Persediaan (Inventory)' }
+    ],
     'user.inventory.goods-receipts': [
-        { label: 'Inventory' },
+        { label: 'Inventory', to: { name: 'user.inventory' } },
         { label: 'Penerimaan Barang (Goods Receipts)' }
     ],
 
@@ -132,9 +135,14 @@ describe('BaseBreadcrumb Architecture & Route Resolution Contract Tests', () => 
         assert.equal(financeBc[0].label, 'Finance')
         assert.equal(financeBc[1].label, 'Permohonan Pembayaran (Payment Requests)')
 
+        const inventoryHomeBc = resolveBreadcrumbItems({ routeName: 'user.inventory' })
+        assert.equal(inventoryHomeBc.length, 1)
+        assert.equal(inventoryHomeBc[0].label, 'Gudang & Persediaan (Inventory)')
+
         const inventoryBc = resolveBreadcrumbItems({ routeName: 'user.inventory.goods-receipts' })
         assert.equal(inventoryBc.length, 2)
         assert.equal(inventoryBc[0].label, 'Inventory')
+        assert.deepEqual(inventoryBc[0].to, { name: 'user.inventory' })
         assert.equal(inventoryBc[1].label, 'Penerimaan Barang (Goods Receipts)')
 
         const prBc = resolveBreadcrumbItems({ routeName: 'user.purchasing.requisitions.create' })

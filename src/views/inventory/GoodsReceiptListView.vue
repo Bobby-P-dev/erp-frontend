@@ -1,56 +1,52 @@
 <script setup>
-import { ref, computed } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, computed, watch } from 'vue'
 import BaseBreadcrumb from '../../components/ui/BaseBreadcrumb.vue'
 import BaseButton from '../../components/ui/BaseButton.vue'
+import BaseTable from '../../components/ui/BaseTable.vue'
+import TableDocumentCell from '../../components/ui/TableDocumentCell.vue'
+import SearchInput from '../../components/ui/SearchInput.vue'
 import Pagination from '../../components/ui/Pagination.vue'
 import StatusBadge from '../../components/ui/StatusBadge.vue'
 import KpiCard from '../../components/ui/KpiCard.vue'
-import TabNavigation from '../../components/ui/TabNavigation.vue'
 import RecordGoodsReceiptModal from '../../components/inventory/RecordGoodsReceiptModal.vue'
 import GoodsReceiptHandoverModal from '../../components/inventory/GoodsReceiptHandoverModal.vue'
 import GoodsBulkHandoverModal from '../../components/inventory/GoodsBulkHandoverModal.vue'
+import GoodsReceiptPreviewModal from '../../components/inventory/GoodsReceiptPreviewModal.vue'
 
+import { useAuthStore } from '../../stores/auth.js'
 import { useDataTable } from '../../composables/useDataTable.js'
 import { useFormatter } from '../../composables/useFormatter.js'
-import { useAuthStore } from '../../stores/auth.js'
 import { getGoodsReceipts } from '../../services/inventoryServices.js'
-import { canAccessStockWorkspace } from '../../services/stockInventoryServices.js'
-import { canReadCustomsQueue, canReadQcQueue } from '../../services/poGoodsReceiptServices.js'
+import { summarizeGoodsReceiptPhysicalByUnit } from '../../utils/goodsReceiptDisplay.js'
 import {
+    AlertTriangle,
     Boxes,
     Package,
     PackageCheck,
     Plus,
-    Search,
-    X,
     Eye,
     Truck,
     CheckCircle2,
-    XCircle,
     Clock,
     Check,
-    Warehouse,
-    FileCheck2,
-    ClipboardCheck
+    RefreshCw
 } from '@lucide/vue'
 
-const router = useRouter()
 const authStore = useAuthStore()
-const canViewStockWorkspace = computed(() => canAccessStockWorkspace(authStore))
-const canViewCustomsQueue = computed(() => canReadCustomsQueue(authStore))
-const canViewQcQueue = computed(() => canReadQcQueue(authStore))
 const { formatDate, formatDateTime } = useFormatter()
 
 // 1. Data Table Composable
 const {
     items,
     isLoading,
+    loadError,
+    hasLoaded,
     searchQuery,
     filters,
     pagination,
     counts,
     fetchData,
+    retry,
     handlePageChange
 } = useDataTable(
     (search, page, perPage, activeFilters) => {
@@ -65,47 +61,58 @@ const {
             receipt_date: '',
             handover_status: ''
         },
-        initialPerPage: 10
+        initialPerPage: 10,
+        errorMessage: 'Gagal memuat daftar penerimaan barang.'
     }
 )
 
-// 2. Modals State
+// 2. Modals & Preview State
 const showHandoverModal = ref(false)
 const handoverTarget = ref(null)
 const showRecordModal = ref(false)
 const showBulkHandoverModal = ref(false)
+const previewReceiptId = ref(null)
+const previewTriggerEl = ref(null)
+
+const activeCompanyId = computed(() =>
+    (authStore.user?.employee ?? authStore.profile)?.company_id
+    ?? (authStore.user?.employee ?? authStore.profile)?.company?.id
+    ?? ''
+)
+const contextSignature = computed(() =>
+    `${authStore.user?.id ?? 'anon'}:${activeCompanyId.value}:${authStore.user?.account_type ?? ''}`
+)
 
 const openHandoverDialog = (item) => {
     handoverTarget.value = item
     showHandoverModal.value = true
 }
 
-const goToDetail = (id) => {
-    router.push({ name: 'user.inventory.goods-receipts.detail', params: { id } })
+const openPreview = (id, event = null) => {
+    previewTriggerEl.value = event?.currentTarget instanceof HTMLElement
+        ? event.currentTarget
+        : (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+    previewReceiptId.value = id
 }
 
-// 3. Metrics & Tabs
-const kpiMetrics = computed(() => {
-    let totalReceipts = counts.value.total || pagination.value.total || items.value.length
-    let pendingPickup = counts.value.pending_pickup || 0
-    let handedOver = counts.value.handed_over || 0
-    let totalUnitsAccepted = 0
+const closePreview = () => {
+    previewReceiptId.value = null
+}
 
-    items.value.forEach(item => {
-        const itemRows = item.items || []
-        itemRows.forEach(row => {
-            const acc = parseFloat(row.quantity_accepted) || 0
-            totalUnitsAccepted += acc
-        })
-    })
-
-    return {
-        totalReceipts,
-        pendingPickup,
-        handedOver,
-        totalUnitsAccepted
-    }
+watch(contextSignature, () => {
+    previewReceiptId.value = null
+    previewTriggerEl.value = null
+    showHandoverModal.value = false
+    handoverTarget.value = null
+    fetchData(1)
 })
+
+// 3. Metrics & Tabs
+const kpiMetrics = computed(() => ({
+    totalReceipts: counts.value.total || pagination.value.total || items.value.length,
+    pendingPickup: counts.value.pending_pickup || 0,
+    handedOver: counts.value.handed_over || 0,
+}))
 
 const handoverTabs = computed(() => [
     { id: '', label: 'Semua Penerimaan', count: counts.value.total ?? pagination.value.total },
@@ -113,90 +120,62 @@ const handoverTabs = computed(() => [
     { id: 'handed_over', label: 'Sudah Diambil Pemohon', count: counts.value.handed_over ?? 0, icon: CheckCircle2, color: 'emerald' }
 ])
 
-const getItemSummary = (item) => {
-    let accepted = 0
-    let rejected = 0
-    ;(item.items || []).forEach(row => {
-        accepted += parseFloat(row.quantity_accepted) || 0
-        rejected += parseFloat(row.quantity_rejected) || 0
-    })
-    return { accepted, rejected }
-}
+const tableColumns = [
+    { key: 'grn', label: 'No. GRN', minWidth: '210px' },
+    { key: 'receipt_date', label: 'Tanggal terima', minWidth: '130px' },
+    { key: 'delivery_note', label: 'Surat jalan / kurir', minWidth: '180px' },
+    { key: 'reference', label: 'Dokumen acuan', minWidth: '190px' },
+    { key: 'physical', label: 'Pemeriksaan fisik', align: 'right', minWidth: '165px' },
+    { key: 'handover', label: 'Status pengambilan', minWidth: '190px' },
+    { key: 'actions', label: 'Aksi', align: 'right', minWidth: '185px' },
+]
+
+const getItemPhysicalSummary = (item) => summarizeGoodsReceiptPhysicalByUnit(item?.items || [])
 </script>
 
 <template>
-    <div class="space-y-6">
+    <div class="inv-list flex min-w-0 flex-col gap-6">
         <BaseBreadcrumb />
 
-        <!-- 1. Header & Quick Actions -->
-        <div class="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-                <div class="flex items-center gap-3">
-                    <span class="inline-flex items-center justify-center p-2.5 rounded-xl bg-blue-50 text-blue-600 border border-blue-100">
-                        <Boxes class="w-5 h-5" />
-                    </span>
-                    <div>
-                        <h1 class="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
-                            Penerimaan Barang (Goods Receipts)
-                        </h1>
-                        <p class="text-xs sm:text-sm text-slate-500 mt-0.5">
-                            Pencatatan barang fisik yang tiba di gudang, verifikasi surat jalan, dan serah terima ke pemohon.
-                        </p>
-                    </div>
+        <!-- 1. Page Header (Aligned with PR/PO) -->
+        <div class="flex flex-col justify-between gap-4 py-1 sm:flex-row sm:items-center">
+            <div class="flex items-center gap-3">
+                <div class="p-3 bg-blue-50 text-[#014BAA] rounded-xl shrink-0">
+                    <Boxes class="w-5 h-5" aria-hidden="true" />
+                </div>
+                <div>
+                    <h1 class="text-2xl font-semibold text-slate-900 tracking-tight">
+                        Penerimaan Barang (Goods Receipts)
+                    </h1>
+                    <p class="text-sm text-slate-500 mt-1">
+                        Pencatatan barang fisik yang tiba di gudang, verifikasi surat jalan, dan serah terima ke pemohon.
+                    </p>
                 </div>
             </div>
 
-            <div class="flex items-center flex-wrap gap-2.5">
-                <RouterLink
-                    v-if="canViewStockWorkspace"
-                    :to="{ name: 'user.inventory.stock' }"
-                    class="px-3.5 py-2.5 text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-xl shadow-2xs transition-colors inline-flex items-center gap-2"
-                >
-                    <Warehouse class="w-4 h-4 text-blue-600" />
-                    <span>Stok Gudang</span>
-                </RouterLink>
-
-                <RouterLink
-                    v-if="canViewCustomsQueue"
-                    :to="{ name: 'user.inventory.exim.customs-queue' }"
-                    class="px-3.5 py-2.5 text-xs font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-xl shadow-2xs transition-colors inline-flex items-center gap-2"
-                >
-                    <FileCheck2 class="w-4 h-4 text-amber-700" />
-                    <span>Antrean BC Exim</span>
-                </RouterLink>
-
-                <RouterLink
-                    v-if="canViewQcQueue"
-                    :to="{ name: 'user.inventory.qc.queue' }"
-                    class="px-3.5 py-2.5 text-xs font-bold text-[#014BAA] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-xl shadow-2xs transition-colors inline-flex items-center gap-2"
-                >
-                    <ClipboardCheck class="w-4 h-4 text-[#014BAA]" />
-                    <span>Antrean QC</span>
-                </RouterLink>
-
+            <div class="flex flex-wrap items-center gap-2.5 shrink-0">
                 <button
                     type="button"
                     @click="showBulkHandoverModal = true"
-                    class="px-3.5 py-2.5 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-xl shadow-2xs transition-colors flex items-center gap-2 cursor-pointer"
+                    class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-sm font-medium transition-colors cursor-pointer"
                 >
-                    <PackageCheck class="w-4 h-4 text-emerald-600" />
+                    <PackageCheck class="w-4 h-4 text-emerald-700" aria-hidden="true" />
                     <span>Serah Terima Borongan (BAST)</span>
                 </button>
 
-                <BaseButton
-                    variant="primary"
-                    size="sm"
+                <button
+                    type="button"
                     @click="showRecordModal = true"
-                    class="shadow-xs flex items-center gap-2"
+                    class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#014BAA] hover:bg-[#013C89] text-white text-sm font-medium transition-colors cursor-pointer"
                 >
-                    <Plus class="w-4 h-4" />
+                    <Plus class="w-4 h-4" aria-hidden="true" />
                     <span>Catat Penerimaan Barang Baru</span>
-                </BaseButton>
+                </button>
             </div>
         </div>
 
-        <!-- 2. KPI Metrics Bar -->
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <!-- 2. KPI Metrics Bar (3 Cards aligned neatly in grid) -->
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <KpiCard
                 title="Total Penerimaan Barang"
                 :value="kpiMetrics.totalReceipts"
@@ -222,239 +201,281 @@ const getItemSummary = (item) => {
                 :clickable="true"
                 @click="filters.handover_status = 'handed_over'"
             />
-            <KpiCard
-                title="Total Fisik Unit Diterima"
-                :value="kpiMetrics.totalUnitsAccepted"
-                unit="Unit"
-                :icon="Boxes"
-                variant="slate"
-            />
         </div>
 
-        <!-- 3. Status Tabs & Filters -->
-        <div class="bg-white border border-slate-200/80 rounded-xl shadow-2xs overflow-hidden">
-            <div class="border-b border-slate-200 bg-slate-50/80 px-4 pt-3">
-                <TabNavigation
-                    v-model="filters.handover_status"
-                    :tabs="handoverTabs"
-                    variant="underline"
-                />
-            </div>
-
-            <!-- Filter Controls -->
-            <div class="p-4 flex flex-col sm:flex-row gap-3">
-                <div class="relative flex-1">
-                    <Search class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                        v-model="searchQuery"
-                        type="text"
-                        placeholder="Cari No. GRN, surat jalan vendor, kurir, pemohon, atau PR..."
-                        class="w-full pl-9 pr-9 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-colors"
-                    />
+        <!-- 3. Unified Table Container (Aligned with PR/PO) -->
+        <section class="min-w-0 bg-white rounded-2xl border border-slate-200/80 flex flex-col overflow-hidden" aria-label="Daftar penerimaan barang">
+            <!-- Status Tab Bar -->
+            <div class="border-b border-slate-100 px-5 pt-2">
+                <div class="flex items-center gap-x-5 overflow-x-auto" role="tablist" aria-label="Filter status pengambilan">
                     <button
-                        v-if="searchQuery"
+                        v-for="tab in handoverTabs"
+                        :key="tab.id"
                         type="button"
-                        @click="searchQuery = ''"
-                        class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        role="tab"
+                        :aria-selected="filters.handover_status === tab.id"
+                        class="shrink-0 border-b-2 py-3 text-sm transition-colors cursor-pointer whitespace-nowrap"
+                        :class="filters.handover_status === tab.id
+                            ? 'border-[#014BAA] font-medium text-[#014BAA]'
+                            : 'border-transparent text-slate-500 hover:text-slate-800'"
+                        @click="filters.handover_status = tab.id"
                     >
-                        <X class="w-4 h-4" />
+                        <span>{{ tab.label }}</span>
+                        <span
+                            v-if="tab.count !== undefined && tab.count !== null"
+                            class="ml-1.5 inline-flex items-center rounded-full px-2 py-0.5 text-xs tabular-nums"
+                            :class="filters.handover_status === tab.id
+                                ? 'bg-blue-50 text-[#014BAA]'
+                                : 'bg-slate-100 text-slate-500'"
+                        >
+                            {{ tab.count }}
+                        </span>
                     </button>
                 </div>
+            </div>
 
-                <div class="sm:w-48">
+            <!-- Search & Filter Toolbar -->
+            <div class="p-5 border-b border-slate-100 bg-white flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div class="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
+                    <div class="w-full sm:max-w-sm">
+                        <SearchInput
+                            v-model="searchQuery"
+                            label="Cari penerimaan barang"
+                            placeholder="Cari No. GRN, surat jalan, kurir, pemohon, atau PR…"
+                            compact
+                            clearable
+                        />
+                    </div>
+
                     <select
                         v-model="filters.status"
-                        class="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-colors"
+                        aria-label="Filter kondisi fisik"
+                        class="w-full sm:w-48 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700 focus:outline-none focus:border-[#014BAA] focus:ring-2 focus:ring-blue-500/20"
                     >
                         <option value="">Semua Kondisi Fisik</option>
                         <option value="completed">Diterima Lengkap</option>
                         <option value="partial">Diterima Sebagian</option>
                     </select>
-                </div>
 
-                <div class="sm:w-44">
                     <input
                         v-model="filters.receipt_date"
                         type="date"
-                        class="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-colors"
+                        aria-label="Filter tanggal terima"
+                        class="w-full sm:w-44 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700 focus:outline-none focus:border-[#014BAA] focus:ring-2 focus:ring-blue-500/20"
                     />
+                </div>
+
+                <div class="flex items-center gap-3 shrink-0 justify-between sm:justify-end">
+                    <span class="text-xs text-slate-500 tabular-nums" aria-live="polite">
+                        {{ pagination.total ?? items.length }} dokumen sesuai filter
+                    </span>
+                    <button
+                        type="button"
+                        @click="retry"
+                        class="p-2 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg border border-slate-200 transition-colors cursor-pointer"
+                        title="Segarkan Data"
+                        aria-label="Segarkan data penerimaan barang"
+                        :disabled="isLoading"
+                    >
+                        <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': isLoading }" />
+                    </button>
                 </div>
             </div>
 
             <!-- Info Callout for Pending Pickup Tab -->
-            <div v-if="filters.handover_status === 'pending_pickup'" class="mx-4 mb-4 p-3 bg-amber-50 border border-amber-200/80 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div v-if="filters.handover_status === 'pending_pickup'" class="mx-5 mt-4 p-3.5 bg-amber-50 border border-amber-200/80 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
                 <div class="flex items-center gap-2.5 text-amber-900">
-                    <Clock class="w-4 h-4 text-amber-600 shrink-0" />
+                    <Clock class="w-4 h-4 text-amber-700 shrink-0" aria-hidden="true" />
                     <span>Ada barang yang tersimpan di gudang menunggu serah terima ke pemohon. Anda dapat melakukan penyerahan borongan lintas PR sekaligus melalui menu BAST.</span>
                 </div>
-                <button
-                    type="button"
+                <BaseButton
+                    variant="secondary"
+                    size="sm"
+                    class="shrink-0 self-start sm:self-auto"
                     @click="showBulkHandoverModal = true"
-                    class="px-3 py-1.5 text-xs font-bold text-amber-900 bg-amber-200/80 hover:bg-amber-300 rounded-lg transition-colors shrink-0 flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
                 >
-                    <PackageCheck class="w-3.5 h-3.5 text-amber-800" />
+                    <PackageCheck class="w-3.5 h-3.5 text-amber-800" aria-hidden="true" />
                     <span>Buka Serah Terima Borongan</span>
-                </button>
+                </BaseButton>
             </div>
 
-            <!-- 4. Data Table -->
-            <div class="overflow-x-auto border-t border-slate-200/80">
-                <table class="w-full text-left border-collapse">
-                    <thead>
-                        <tr class="bg-slate-50/80 border-b border-slate-200/80 text-xs font-bold text-slate-600 uppercase tracking-wider">
-                            <th class="py-3 px-4">No. GRN</th>
-                            <th class="py-3 px-4">Tanggal Terima</th>
-                            <th class="py-3 px-4">Surat Jalan / Kurir</th>
-                            <th class="py-3 px-4">Dokumen Acuan</th>
-                            <th class="py-3 px-4">Pemeriksaan Fisik</th>
-                            <th class="py-3 px-4">Status Pengambilan Pemohon</th>
-                            <th class="py-3 px-4 text-right">Aksi</th>
-                        </tr>
-                    </thead>
-                    <tbody class="divide-y divide-slate-100 text-sm">
-                        <tr v-if="isLoading" class="bg-white">
-                            <td colspan="7" class="py-12 text-center text-slate-400">
-                                <div class="inline-flex items-center gap-2 font-medium">
-                                    <div class="w-4 h-4 border-2 border-blue-600 border-t-transparent rounded-full animate-spin"></div>
-                                    Memuat data penerimaan barang fisik...
-                                </div>
-                            </td>
-                        </tr>
+            <p id="gr-table-hint" class="px-5 pt-3 text-xs text-slate-500 xl:hidden">
+                Geser tabel untuk melihat seluruh kolom dan aksi.
+            </p>
 
-                        <tr v-else-if="items.length === 0" class="bg-white">
-                            <td colspan="7" class="py-14 text-center">
-                                <div class="w-12 h-12 rounded-xl bg-slate-50 text-slate-400 mx-auto flex items-center justify-center border border-slate-200/60 mb-2">
-                                    <Boxes class="w-6 h-6" />
-                                </div>
-                                <p class="text-base font-semibold text-slate-700">Belum ada data penerimaan barang</p>
-                                <p class="text-xs text-slate-400 mt-1">Coba sesuaikan tab filter atau klik "Catat Penerimaan Barang Baru".</p>
-                            </td>
+            <!-- 4. BaseTable -->
+            <div class="inv-table min-w-0">
+                <BaseTable
+                    :columns="tableColumns"
+                    min-width="1060px"
+                    label="Daftar penerimaan barang"
+                    :busy="isLoading"
+                    aria-describedby="gr-table-hint"
+                >
+                    <template v-if="isLoading || (!hasLoaded && !loadError)">
+                        <tr v-for="n in 5" :key="`gr-skeleton-${n}`" class="border-b border-slate-100 last:border-b-0">
+                            <td><div class="erp-skeleton h-4 w-32 rounded" /><div class="erp-skeleton mt-2 h-3 w-24 rounded" /></td>
+                            <td><div class="erp-skeleton h-4 w-24 rounded" /></td>
+                            <td><div class="erp-skeleton h-4 w-28 rounded" /><div class="erp-skeleton mt-2 h-3 w-20 rounded" /></td>
+                            <td><div class="erp-skeleton h-4 w-28 rounded" /><div class="erp-skeleton mt-2 h-3 w-24 rounded" /></td>
+                            <td><div class="erp-skeleton ml-auto h-4 w-20 rounded" /></td>
+                            <td><div class="erp-skeleton h-6 w-28 rounded-full" /></td>
+                            <td><div class="ml-auto flex justify-end gap-1.5"><div class="erp-skeleton h-7 w-24 rounded-lg" /><div class="erp-skeleton h-7 w-7 rounded-lg" /></div></td>
                         </tr>
+                    </template>
 
-                        <tr
-                            v-else
-                            v-for="item in items"
-                            :key="item.id"
-                            class="hover:bg-slate-50/60 transition-colors"
-                        >
-                            <!-- No GRN -->
-                            <td class="py-3.5 px-4 font-mono font-bold text-blue-600">
-                                <button
-                                    type="button"
-                                    @click="goToDetail(item.id)"
-                                    class="hover:underline text-left cursor-pointer text-sm"
-                                >
-                                    {{ item.grn_number }}
-                                </button>
-                                <div class="text-[11px] text-slate-400 font-sans mt-0.5">
-                                    Petugas: {{ item.received_by_user?.name || '-' }}
+                    <tr v-else-if="loadError">
+                        <td colspan="7" class="py-12! text-center">
+                            <div class="flex flex-col items-center justify-center max-w-md mx-auto space-y-3">
+                                <div class="p-3 bg-rose-50 rounded-xl border border-rose-200/80">
+                                    <AlertTriangle class="w-5 h-5 text-rose-600" aria-hidden="true" />
                                 </div>
+                                <p role="alert" class="text-sm font-medium text-rose-800">{{ loadError }}</p>
+                                <BaseButton variant="secondary" size="sm" @click="retry">
+                                    Coba Lagi
+                                </BaseButton>
+                            </div>
+                        </td>
+                    </tr>
+
+                    <tr v-else-if="hasLoaded && items.length === 0">
+                        <td colspan="7" class="py-14! text-center">
+                            <div class="flex flex-col items-center justify-center max-w-sm mx-auto text-slate-400 space-y-2.5">
+                                <div class="p-3 bg-slate-100 rounded-xl border border-slate-200/80">
+                                    <Boxes class="w-6 h-6 text-slate-400" aria-hidden="true" />
+                                </div>
+                                <p class="text-sm font-semibold text-slate-700">
+                                    {{ searchQuery || filters.status || filters.receipt_date || filters.handover_status ? 'Tidak ada penerimaan barang yang cocok dengan filter' : 'Belum ada data penerimaan barang' }}
+                                </p>
+                                <p class="text-xs text-slate-500">
+                                    Coba sesuaikan filter atau klik "Catat Penerimaan Barang Baru" untuk memulai.
+                                </p>
+                            </div>
+                        </td>
+                    </tr>
+
+                    <template v-else>
+                        <tr v-for="item in items" :key="item.id">
+                            <!-- No GRN (Preview Read-Only) -->
+                            <td>
+                                <TableDocumentCell
+                                    :number="item.grn_number"
+                                    :description="item.received_by_user?.name ? `Petugas: ${item.received_by_user.name}` : 'Petugas belum tercatat'"
+                                    @open="(e) => openPreview(item.id, e)"
+                                />
                             </td>
 
                             <!-- Tanggal Terima -->
-                            <td class="py-3.5 px-4 text-slate-700 font-medium">
+                            <td class="text-slate-600 whitespace-nowrap">
                                 {{ formatDate(item.receipt_date) }}
                             </td>
 
                             <!-- No Surat Jalan / Resi -->
-                            <td class="py-3.5 px-4">
-                                <div class="font-mono font-semibold text-slate-800">
-                                    {{ item.delivery_note_number || '-' }}
-                                </div>
-                                <div v-if="item.shipping_carrier" class="text-xs text-slate-500 flex items-center gap-1 mt-0.5">
-                                    <Truck class="w-3.5 h-3.5 text-slate-400" />
-                                    {{ item.shipping_carrier }}
-                                </div>
+                            <td>
+                                <p class="font-medium text-slate-800">{{ item.delivery_note_number || '—' }}</p>
+                                <p v-if="item.shipping_carrier" class="mt-1 flex items-center gap-1 text-xs text-slate-500">
+                                    <Truck class="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                                    <span class="truncate">{{ item.shipping_carrier }}</span>
+                                </p>
                             </td>
 
                             <!-- Dokumen Acuan -->
-                            <td class="py-3.5 px-4">
-                                <div v-if="item.direct_purchase" class="font-mono font-bold text-slate-800">
+                            <td>
+                                <p v-if="item.direct_purchase" class="font-medium text-slate-800">
                                     {{ item.direct_purchase.dp_number }}
-                                </div>
-                                <div v-if="item.purchase_requisition" class="text-xs font-mono text-blue-600 mt-0.5">
+                                </p>
+                                <p v-if="item.purchase_requisition" class="mt-0.5 text-xs font-medium text-[#014BAA]">
                                     PR: {{ item.purchase_requisition.pr_number }}
-                                </div>
-                                <div class="text-[11px] text-slate-500">
-                                    Pemohon: {{ item.purchase_requisition?.requester?.name || item.direct_purchase?.supplier?.name || '-' }}
-                                </div>
+                                </p>
+                                <p class="mt-0.5 text-xs text-slate-500 truncate max-w-[220px]">
+                                    Pemohon: {{ item.purchase_requisition?.requester?.name || item.purchase_requisition?.requester_name || item.direct_purchase?.supplier?.name || '-' }}
+                                </p>
                             </td>
 
-                            <!-- Pemeriksaan Fisik -->
-                            <td class="py-3.5 px-4">
-                                <div class="flex items-center gap-2">
-                                    <span class="inline-flex items-center gap-1 text-emerald-700 font-semibold text-xs">
-                                        <CheckCircle2 class="w-3.5 h-3.5" />
-                                        {{ getItemSummary(item).accepted }} Baik
-                                    </span>
-                                    <span
-                                        v-if="getItemSummary(item).rejected > 0"
-                                        class="inline-flex items-center gap-1 text-rose-700 font-semibold text-xs"
-                                    >
-                                        <XCircle class="w-3.5 h-3.5" />
-                                        {{ getItemSummary(item).rejected }} Ditolak
-                                    </span>
-                                </div>
+                            <!-- Pemeriksaan Fisik (right-aligned tabular-nums dengan satuan per grup unit) -->
+                            <td class="text-right whitespace-nowrap">
+                                <template v-if="getItemPhysicalSummary(item).groups.length">
+                                    <div v-for="(group, gIdx) in getItemPhysicalSummary(item).groups" :key="`${item.id}-u-${gIdx}`" :class="{ 'mt-1.5': gIdx > 0 }">
+                                        <p class="font-medium tabular-nums text-emerald-700">
+                                            {{ group.acceptedFormatted }} Baik
+                                        </p>
+                                        <p
+                                            v-if="group.hasRejected"
+                                            class="mt-0.5 text-xs font-medium tabular-nums text-rose-700"
+                                        >
+                                            {{ group.rejectedFormatted }} Ditolak
+                                        </p>
+                                    </div>
+                                </template>
+                                <span v-else class="text-xs text-slate-400">—</span>
                             </td>
 
                             <!-- Status Penyerahan ke Pemohon (Handover) -->
-                            <td class="py-3.5 px-4">
-                                <div class="flex flex-col gap-1 items-start">
+                            <td>
+                                <div class="flex flex-col items-start gap-1">
                                     <StatusBadge
                                         :status="item.handover_status === 'handed_over' ? 'handed_over' : 'pending_pickup'"
                                         size="sm"
+                                        :dot="false"
                                     />
-
-                                    <div v-if="item.handover_status === 'handed_over'" class="text-[11px] text-slate-500">
-                                        <span>Diambil oleh: <strong>{{ item.received_by_requester_user?.name || 'Pemohon' }}</strong></span>
+                                    <p v-if="item.handover_status === 'handed_over'" class="text-xs text-slate-500">
+                                        Diambil: <span class="font-medium text-slate-700">{{ item.received_by_requester_user?.name || 'Pemohon' }}</span>
                                         <span v-if="item.handed_over_at" class="block text-slate-400">
                                             {{ formatDateTime(item.handed_over_at) }}
                                         </span>
-                                    </div>
-                                    <div v-else class="text-[11px] text-amber-700">
-                                        <span>Menunggu pemohon: <strong>{{ item.purchase_requisition?.requester?.name || '-' }}</strong></span>
-                                    </div>
+                                    </p>
+                                    <p v-else class="text-xs text-amber-800">
+                                        Menunggu: <span class="font-medium">{{ item.purchase_requisition?.requester?.name || item.purchase_requisition?.requester_name || '-' }}</span>
+                                    </p>
                                 </div>
                             </td>
 
                             <!-- Aksi -->
-                            <td class="py-3.5 px-4 text-right">
-                                <div class="flex items-center justify-end gap-2">
-                                    <!-- Tombol Serahkan Barang (Jika belum diambil) -->
+                            <td>
+                                <div class="flex items-center justify-end gap-1.5 whitespace-nowrap">
                                     <button
                                         v-if="item.handover_status !== 'handed_over'"
                                         type="button"
                                         @click="openHandoverDialog(item)"
-                                        class="px-3 py-1.5 text-xs font-bold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors inline-flex items-center gap-1.5 shadow-2xs cursor-pointer"
-                                        title="Catat serah terima barang ke pemohon"
+                                        :aria-label="`Serahkan barang ${item.grn_number}`"
+                                        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#014BAA] hover:bg-[#013C89] text-white text-xs font-medium transition-colors cursor-pointer"
                                     >
-                                        <Check class="w-3.5 h-3.5" />
-                                        Serahkan Barang
+                                        <Check class="w-3.5 h-3.5" aria-hidden="true" />
+                                        <span>Serahkan Barang</span>
                                     </button>
 
                                     <button
                                         type="button"
-                                        @click="goToDetail(item.id)"
-                                        class="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200/80 transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                        @click="openPreview(item.id, $event)"
+                                        :aria-label="`Lihat ringkasan ${item.grn_number}`"
+                                        title="Lihat Ringkasan GRN"
+                                        class="p-2 text-slate-600 hover:text-[#014BAA] hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
                                     >
-                                        <Eye class="w-3.5 h-3.5" />
-                                        Detail
+                                        <Eye class="w-4 h-4" aria-hidden="true" />
                                     </button>
                                 </div>
                             </td>
                         </tr>
-                    </tbody>
-                </table>
+                    </template>
+                </BaseTable>
             </div>
 
             <!-- Pagination -->
-            <div class="p-4 border-t border-slate-100 flex items-center justify-between">
+            <div v-if="!isLoading && !loadError && pagination.total > 0" class="border-t border-slate-200/80 bg-slate-50/40">
                 <Pagination
                     :pagination="pagination"
-                    @page-change="handlePageChange"
+                    @change-page="handlePageChange"
                 />
             </div>
-        </div>
+        </section>
+
+        <!-- Preview Read-Only GRN -->
+        <GoodsReceiptPreviewModal
+            v-if="previewReceiptId"
+            :receipt-id="previewReceiptId"
+            :return-focus-to="previewTriggerEl"
+            @close="closePreview"
+        />
 
         <!-- 5. Modal Catat Penerimaan Baru -->
         <RecordGoodsReceiptModal
@@ -476,3 +497,13 @@ const getItemSummary = (item) => {
         />
     </div>
 </template>
+
+<style scoped>
+.inv-list button:focus-visible, .inv-list a:focus-visible, .inv-list select:focus-visible, .inv-list input:focus-visible {
+    outline: 2px solid #014baa;
+    outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+    .inv-list :deep(*) { transition: none !important; }
+}
+</style>

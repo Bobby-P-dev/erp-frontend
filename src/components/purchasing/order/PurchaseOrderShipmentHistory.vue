@@ -677,7 +677,11 @@ function countShipmentLots(shipment) {
 
                                 <RouterLink
                                     v-if="canReadGr"
-                                    :to="{ name: 'user.inventory.po-goods-receipts.detail', params: { companyId: po.company_id, receiptId: gr.id } }"
+                                    :to="{
+                                        name: 'user.inventory.po-goods-receipts.detail',
+                                        params: { companyId: po.company_id, receiptId: gr.id },
+                                        query: { from: 'po', po_id: String(po.id) },
+                                    }"
                                     class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-[#014BAA] hover:bg-blue-50"
                                 >
                                     <Eye class="size-3.5" />

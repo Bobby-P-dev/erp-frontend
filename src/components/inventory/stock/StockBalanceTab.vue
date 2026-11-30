@@ -1,9 +1,11 @@
 <script setup>
 import { ref, watch, onMounted } from 'vue'
-import { Search, RefreshCw, AlertCircle, Lock, PackageOpen } from '@lucide/vue'
+import { RefreshCw, AlertCircle, Lock, PackageOpen } from '@lucide/vue'
 import BaseTable from '../../ui/BaseTable.vue'
 import Pagination from '../../ui/Pagination.vue'
 import BaseButton from '../../ui/BaseButton.vue'
+import SearchInput from '../../ui/SearchInput.vue'
+import StatusBadge from '../../ui/StatusBadge.vue'
 import { listWarehouseLocations } from '../../../services/warehouseMasterServices.js'
 import { listStockBalances, extractApiError } from '../../../services/stockInventoryServices.js'
 import {
@@ -142,16 +144,28 @@ onMounted(() => {
 </script>
 
 <template>
-    <div class="space-y-4">
-        <!-- Filters -->
-        <div class="bg-white rounded-2xl border border-slate-200/80 p-4 space-y-3 shadow-2xs">
-            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <div>
-                    <label for="bal-warehouse" class="block text-xs font-bold text-slate-700 mb-1">Gudang</label>
+    <div class="flex min-w-0 flex-col">
+        <!-- Toolbar -->
+        <div class="p-5 border-b border-slate-100 bg-white space-y-3">
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+                <div class="lg:col-span-4">
+                    <label for="bal-search" class="block text-xs font-medium text-slate-600 mb-1.5">Cari Barang</label>
+                    <SearchInput
+                        id="bal-search"
+                        v-model="searchInput"
+                        label="Cari barang"
+                        placeholder="Nama atau kode barang..."
+                        compact
+                        clearable
+                    />
+                </div>
+
+                <div class="lg:col-span-3">
+                    <label for="bal-warehouse" class="block text-xs font-medium text-slate-600 mb-1.5">Gudang</label>
                     <select
                         id="bal-warehouse"
                         v-model="selectedWarehouseId"
-                        class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                        class="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700 focus:border-[#014BAA] focus:outline-none focus:ring-2 focus:ring-[#014BAA]/10"
                     >
                         <option value="">Semua Gudang</option>
                         <option v-for="wh in warehouses" :key="wh.id" :value="wh.id">
@@ -160,13 +174,13 @@ onMounted(() => {
                     </select>
                 </div>
 
-                <div>
-                    <label for="bal-location" class="block text-xs font-bold text-slate-700 mb-1">Lokasi</label>
+                <div class="lg:col-span-3">
+                    <label for="bal-location" class="block text-xs font-medium text-slate-600 mb-1.5">Lokasi</label>
                     <select
                         id="bal-location"
                         v-model="selectedLocationId"
                         :disabled="!selectedWarehouseId || locationsLoading"
-                        class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                        class="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700 disabled:bg-slate-50 disabled:text-slate-400 focus:border-[#014BAA] focus:outline-none focus:ring-2 focus:ring-[#014BAA]/10"
                     >
                         <option value="">{{ locationsLoading ? 'Memuat lokasi...' : 'Semua Lokasi' }}</option>
                         <option v-for="loc in locations" :key="loc.id" :value="loc.id">
@@ -175,139 +189,149 @@ onMounted(() => {
                     </select>
                 </div>
 
-                <div>
-                    <label for="bal-search" class="block text-xs font-bold text-slate-700 mb-1">Cari Barang</label>
-                    <div class="relative">
-                        <Search class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                            id="bal-search"
-                            v-model="searchInput"
-                            type="text"
-                            placeholder="Nama atau kode barang..."
-                            class="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-                        />
-                    </div>
-                </div>
-
-                <div class="flex items-end justify-between gap-2 pb-0.5">
-                    <label class="inline-flex items-center gap-2 text-sm font-semibold text-slate-800 cursor-pointer select-none">
-                        <input
-                            v-model="availableOnly"
-                            type="checkbox"
-                            class="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-                        />
-                        <span>Stok tersedia saja</span>
-                    </label>
-
-                    <BaseButton variant="secondary" size="sm" @click="fetchBalances(pagination.current_page)" :disabled="loading">
+                <div class="lg:col-span-2 flex items-center justify-between lg:justify-end gap-2 pb-1">
+                    <span class="text-xs text-slate-500 tabular-nums whitespace-nowrap" aria-live="polite">
+                        {{ pagination.total }} baris
+                    </span>
+                    <button
+                        type="button"
+                        @click="fetchBalances(pagination.current_page)"
+                        :disabled="loading"
+                        class="p-2 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg border border-slate-200 transition-colors cursor-pointer disabled:opacity-50"
+                        title="Muat ulang saldo stok"
+                        aria-label="Muat ulang saldo stok"
+                    >
                         <RefreshCw class="w-4 h-4" :class="{ 'animate-spin': loading }" />
-                        <span class="sr-only sm:not-sr-only">Muat Ulang</span>
-                    </BaseButton>
+                    </button>
                 </div>
             </div>
-            <p v-if="availableOnly" class="text-xs text-slate-500">
-                Menampilkan hanya saldo positif pada lokasi <strong>Bahan Baku</strong> dan <strong>Barang Jadi</strong> yang aktif dalam gudang aktif.
-            </p>
+
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <label class="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer select-none">
+                    <input
+                        v-model="availableOnly"
+                        type="checkbox"
+                        class="w-4 h-4 rounded border-slate-300 accent-[#014BAA] focus:ring-[#014BAA]"
+                    />
+                    <span>Stok tersedia saja</span>
+                </label>
+
+                <p v-if="availableOnly" class="text-xs text-slate-500">
+                    Menampilkan hanya saldo positif pada lokasi <strong class="font-medium text-slate-700">Bahan Baku</strong> dan <strong class="font-medium text-slate-700">Barang Jadi</strong> yang aktif.
+                </p>
+            </div>
         </div>
 
         <!-- Forbidden State -->
-        <div v-if="errorState.status === 403" class="bg-rose-50 border border-rose-200 rounded-2xl p-6 text-center space-y-2">
-            <Lock class="w-7 h-7 text-rose-600 mx-auto" />
-            <p class="text-sm font-bold text-rose-900">Akses Saldo Stok Ditolak</p>
-            <p class="text-xs text-rose-700">{{ errorState.message }}</p>
+        <div v-if="errorState.status === 403" class="p-8 text-center space-y-2">
+            <div class="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200/80 flex items-center justify-center mx-auto">
+                <Lock class="w-5 h-5 text-rose-600" />
+            </div>
+            <p class="text-sm font-medium text-rose-900">Akses Saldo Stok Ditolak</p>
+            <p class="text-xs text-rose-700 max-w-md mx-auto">{{ errorState.message }}</p>
         </div>
 
         <!-- Generic Error State -->
-        <div v-else-if="errorState.message" class="bg-rose-50 border border-rose-200 rounded-2xl p-5 flex items-center justify-between gap-4">
+        <div v-else-if="errorState.message" class="m-5 bg-rose-50 border border-rose-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
             <div class="flex items-center gap-3 text-rose-800 text-sm">
-                <AlertCircle class="w-5 h-5 shrink-0 text-rose-600" />
+                <AlertCircle class="w-4 h-4 shrink-0 text-rose-600" />
                 <span>{{ errorState.message }}</span>
             </div>
             <BaseButton variant="secondary" size="sm" @click="fetchBalances(pagination.current_page)">Coba Lagi</BaseButton>
         </div>
 
         <!-- Table -->
-        <div v-else class="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
-            <BaseTable :columns="columns">
-                <tr v-if="loading">
-                    <td colspan="4" class="px-6 py-12 text-center text-sm text-slate-500">
-                        <div class="inline-flex items-center gap-2 font-medium">
-                            <RefreshCw class="w-4 h-4 animate-spin text-blue-600" />
-                            <span>Memuat saldo stok gudang...</span>
-                        </div>
-                    </td>
-                </tr>
+        <template v-else>
+            <BaseTable :columns="columns" min-width="820px" label="Daftar saldo stok gudang" :busy="loading">
+                <!-- Loading Skeleton -->
+                <template v-if="loading">
+                    <tr v-for="n in 5" :key="n" class="animate-pulse">
+                        <td>
+                            <div class="h-4 w-44 rounded bg-slate-200" />
+                            <div class="mt-2 h-3 w-28 rounded bg-slate-100" />
+                        </td>
+                        <td>
+                            <div class="h-4 w-36 rounded bg-slate-200" />
+                        </td>
+                        <td>
+                            <div class="h-4 w-36 rounded bg-slate-200" />
+                            <div class="mt-2 h-5 w-24 rounded-full bg-slate-100" />
+                        </td>
+                        <td class="text-right">
+                            <div class="ml-auto h-4 w-24 rounded bg-slate-200" />
+                        </td>
+                    </tr>
+                </template>
 
+                <!-- Empty State -->
                 <tr v-else-if="rows.length === 0">
-                    <td colspan="4" class="px-6 py-12 text-center">
-                        <div class="flex flex-col items-center justify-center max-w-md mx-auto text-slate-500 space-y-2">
-                            <PackageOpen class="w-7 h-7 text-slate-400" />
-                            <p class="text-sm font-bold text-slate-800">Belum Ada Saldo Stok yang Cocok</p>
-                            <p class="text-xs text-slate-500">
+                    <td colspan="4" class="py-14 text-center">
+                        <div class="flex flex-col items-center justify-center max-w-sm mx-auto">
+                            <div class="w-12 h-12 rounded-2xl bg-slate-50 border border-slate-200/80 flex items-center justify-center mb-3">
+                                <PackageOpen class="w-6 h-6 text-slate-400" />
+                            </div>
+                            <h3 class="text-sm font-medium text-slate-900">Belum ada saldo stok yang cocok</h3>
+                            <p class="text-xs text-slate-500 mt-1">
                                 Ubah filter pencarian atau catat saldo awal hitung fisik untuk mulai mencatat persediaan.
                             </p>
                         </div>
                     </td>
                 </tr>
 
-                <tr
-                    v-else
-                    v-for="row in rows"
-                    :key="row.id"
-                    class="hover:bg-slate-50/80 transition-colors"
-                >
-                    <td class="px-6 py-4">
-                        <div class="text-sm font-bold text-slate-900">
+                <!-- Rows -->
+                <tr v-else v-for="row in rows" :key="row.id">
+                    <td>
+                        <div class="text-sm font-medium text-slate-900">
                             {{ formatEntityLabel(row.item, 'Barang') }}
                         </div>
-                        <div class="text-xs text-slate-500 mt-0.5">
-                            Satuan Stok: <span class="font-semibold text-slate-700">{{ row.unit?.code || row.unit?.name || `Unit #${row.unit?.id}` }}</span>
+                        <div class="text-xs text-slate-500 mt-1">
+                            Satuan Stok: <span class="text-slate-700">{{ row.unit?.code || row.unit?.name || `Unit #${row.unit?.id}` }}</span>
                         </div>
                     </td>
 
-                    <td class="px-6 py-4">
-                        <div class="text-sm font-semibold text-slate-800">
+                    <td>
+                        <div class="text-sm text-slate-800">
                             {{ formatEntityLabel(row.warehouse, 'Gudang') }}
                         </div>
-                        <span
-                            v-if="row.warehouse && !row.warehouse.is_active"
-                            class="inline-flex items-center px-2 py-0.5 mt-1 rounded-md text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200"
-                        >
-                            Gudang Nonaktif
-                        </span>
+                        <div v-if="row.warehouse && !row.warehouse.is_active" class="mt-1">
+                            <StatusBadge variant="amber" label="Gudang Nonaktif" size="sm" :dot="false" />
+                        </div>
                     </td>
 
-                    <td class="px-6 py-4">
-                        <div class="text-sm font-semibold text-slate-800">
+                    <td>
+                        <div class="text-sm text-slate-800">
                             {{ formatEntityLabel(row.location, 'Lokasi') }}
                         </div>
                         <div class="flex flex-wrap items-center gap-1.5 mt-1">
-                            <span
-                                class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold border"
-                                :class="['raw_material', 'finished_goods'].includes(row.location?.type)
-                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                    : 'bg-slate-100 text-slate-700 border-slate-200'"
-                            >
-                                {{ formatLocationType(row.location?.type) }}
-                            </span>
-                            <span
+                            <StatusBadge
+                                :variant="['raw_material', 'finished_goods'].includes(row.location?.type) ? 'emerald' : 'slate'"
+                                :label="formatLocationType(row.location?.type)"
+                                size="sm"
+                                :dot="false"
+                            />
+                            <StatusBadge
                                 v-if="row.location && !row.location.is_active"
-                                class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200"
-                            >
-                                Lokasi Nonaktif
-                            </span>
+                                variant="amber"
+                                label="Lokasi Nonaktif"
+                                size="sm"
+                                :dot="false"
+                            />
                         </div>
                     </td>
 
-                    <td class="px-6 py-4 text-right whitespace-nowrap">
-                        <span class="text-base font-extrabold font-mono text-slate-900">
+                    <td class="text-right whitespace-nowrap">
+                        <span class="text-sm font-medium tabular-nums text-slate-900">
                             {{ formatStockQuantity(row.quantity, row.unit?.code || '') }}
                         </span>
                     </td>
                 </tr>
             </BaseTable>
 
+            <div class="flex items-center justify-end border-t border-slate-100 bg-slate-50/40 px-5 py-2 text-[11px] text-slate-500 lg:hidden">
+                Geser tabel ke samping untuk melihat seluruh kolom
+            </div>
+
             <Pagination :pagination="pagination" @change-page="fetchBalances" />
-        </div>
+        </template>
     </div>
 </template>

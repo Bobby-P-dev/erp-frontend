@@ -1,8 +1,8 @@
-import { ref, watch, onMounted } from 'vue'
+import { ref, watch, onMounted, onBeforeUnmount, getCurrentInstance } from 'vue'
 
 /**
  * Reusable data table management composable for ERP Frontend.
- * Handles state for pagination, debounced searching, filtering, and loading lifecycle.
+ * Handles state for pagination, debounced searching, filtering, error recovery, and loading lifecycle.
  *
  * @param {Function} fetchFn - Async function returning response data: { data: [], meta: {}, counts: {} }
  * @param {Object} options - Configuration options:
@@ -10,17 +10,24 @@ import { ref, watch, onMounted } from 'vue'
  *   - initialPerPage {Number}: initial items per page (default: 10)
  *   - debounceMs {Number}: search debounce in milliseconds (default: 350)
  *   - immediate {Boolean}: whether to auto-fetch on mount (default: true)
+ *   - errorMessage {String}: fallback Indonesian error message on failure
+ *   - throwOnError {Boolean}: rethrow error from fetchData when caller handles catch explicitly (default: false)
  */
 export function useDataTable(fetchFn, options = {}) {
     const {
         initialFilters = {},
         initialPerPage = 10,
         debounceMs = 350,
-        immediate = true
+        immediate = true,
+        errorMessage = 'Gagal memuat data.',
+        throwOnError = false,
     } = options
 
     const items = ref([])
     const isLoading = ref(false)
+    const loadError = ref('')
+    const hasLoaded = ref(false)
+    const activePage = ref(1)
     const searchQuery = ref('')
     const filters = ref({ ...initialFilters })
     const counts = ref({})
@@ -35,22 +42,31 @@ export function useDataTable(fetchFn, options = {}) {
     })
 
     let searchTimeout = null
+    let requestToken = 0
 
     const fetchData = async (page = 1) => {
         if (!fetchFn) return
+        const token = ++requestToken
+        const pageNum = Math.max(1, Number(page) || 1)
+        const perPageNum = Number(pagination.value.per_page) || 10
+
+        activePage.value = pageNum
         isLoading.value = true
+        loadError.value = ''
+
         try {
-            const pageNum = Number(page) || 1
-            const perPageNum = Number(pagination.value.per_page) || 10
             const response = await fetchFn(
                 searchQuery.value,
                 pageNum,
                 perPageNum,
                 { ...filters.value }
             )
+            if (token !== requestToken) return response
 
             const rawItems = response?.data || response || []
             items.value = Array.isArray(rawItems) ? rawItems : []
+            hasLoaded.value = true
+            loadError.value = ''
 
             if (response?.counts) {
                 counts.value = { ...response.counts }
@@ -61,8 +77,8 @@ export function useDataTable(fetchFn, options = {}) {
                 pagination.value = {
                     current_page: meta.current_page || pageNum,
                     last_page: meta.last_page || 1,
-                    from: meta.from || (items.value.length > 0 ? 1 : 0),
-                    to: meta.to || items.value.length,
+                    from: meta.from ?? (items.value.length > 0 ? 1 : 0),
+                    to: meta.to ?? items.value.length,
                     total: meta.total ?? items.value.length,
                     per_page: meta.per_page || perPageNum
                 }
@@ -76,15 +92,34 @@ export function useDataTable(fetchFn, options = {}) {
                     per_page: perPageNum
                 }
             }
+            activePage.value = Number(pagination.value.current_page || pageNum)
             return response
         } catch (error) {
+            if (token !== requestToken) return null
             console.error('[useDataTable] Failed to fetch data:', error)
             items.value = []
-            throw error
+            pagination.value = {
+                ...pagination.value,
+                current_page: pageNum,
+                from: 0,
+                to: 0,
+            }
+            const status = error?.response?.status
+            loadError.value = error?.response?.data?.message
+                || (status === 403 ? 'Anda tidak memiliki izin memuat data ini.' : '')
+                || errorMessage
+            if (throwOnError) {
+                throw error
+            }
+            return null
         } finally {
-            isLoading.value = false
+            if (token === requestToken) {
+                isLoading.value = false
+            }
         }
     }
+
+    const retry = () => fetchData(activePage.value)
 
     const handlePageChange = (page) => {
         fetchData(page)
@@ -123,6 +158,13 @@ export function useDataTable(fetchFn, options = {}) {
         fetchData(1)
     }, { deep: true })
 
+    if (getCurrentInstance()) {
+        onBeforeUnmount(() => {
+            requestToken++
+            if (searchTimeout) clearTimeout(searchTimeout)
+        })
+    }
+
     if (immediate) {
         onMounted(() => {
             fetchData(pagination.value.current_page || 1)
@@ -132,11 +174,15 @@ export function useDataTable(fetchFn, options = {}) {
     return {
         items,
         isLoading,
+        loadError,
+        hasLoaded,
+        activePage,
         searchQuery,
         filters,
         pagination,
         counts,
         fetchData,
+        retry,
         handlePageChange,
         handlePerPageChange,
         clearSearch,

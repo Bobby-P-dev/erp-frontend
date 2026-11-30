@@ -38,7 +38,9 @@ export const inventoryRoutes = [
         children: [
             {
                 path: '',
-                redirect: { name: 'user.inventory.goods-receipts' },
+                name: 'user.inventory',
+                component: () => import('../../views/inventory/InventoryHomeView.vue'),
+                meta: { requiresAuth: true, title: 'Gudang & Persediaan (Inventory)' },
             },
             {
                 path: 'goods-receipts',

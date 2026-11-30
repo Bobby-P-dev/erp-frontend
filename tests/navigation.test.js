@@ -25,7 +25,7 @@ describe('1. ERP Module Registry (src/config/modules.js)', () => {
 
         const inventory = activeModules.find(m => m.id === 'inventory');
         assert.ok(inventory);
-        assert.equal(inventory.routeName, 'user.inventory.goods-receipts');
+        assert.equal(inventory.routeName, 'user.inventory');
         assert.equal(inventory.status, 'active');
     });
 

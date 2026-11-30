@@ -2,7 +2,11 @@
 import { ref, onMounted, onBeforeUnmount, nextTick, useId } from 'vue'
 import { X } from '@lucide/vue'
 
-defineProps({ title: { type: String, required: true } })
+const props = defineProps({
+    title: { type: String, required: true },
+    returnFocusTo: { type: Object, default: null },
+    restoreFocus: { type: Boolean, default: true },
+})
 const emit = defineEmits(['close'])
 const titleId = useId()
 const dialog = ref(null)
@@ -39,7 +43,9 @@ onBeforeUnmount(() => {
     document.removeEventListener('keydown', onKeydown)
     document.body.style.overflow = previousOverflow
     if (appRoot) appRoot.inert = previousInert
-    if (previousFocus?.isConnected) previousFocus.focus()
+    if (!props.restoreFocus) return
+    const target = props.returnFocusTo && props.returnFocusTo.isConnected ? props.returnFocusTo : previousFocus
+    if (target?.isConnected) target.focus()
     else appRoot?.querySelector('input:not(:disabled), button:not(:disabled), a[href]')?.focus()
 })
 </script>
@@ -52,9 +58,12 @@ onBeforeUnmount(() => {
                     <h2 :id="titleId" class="text-sm font-medium text-slate-700">{{ title }}</h2>
                     <button type="button" aria-label="Tutup detail" class="rounded-lg p-2 text-slate-500 hover:bg-slate-100" @click="requestClose"><X class="size-5" /></button>
                 </header>
-                <div class="min-h-0 overflow-y-auto p-5 sm:p-7"><slot /></div>
-                <footer class="flex justify-end border-t border-slate-100 px-5 py-3 sm:px-7">
-                    <button type="button" class="rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" @click="requestClose">Tutup</button>
+                <div class="min-h-0 overflow-y-auto overscroll-contain p-5 sm:p-7"><slot /></div>
+                <footer class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-5 py-3 sm:px-7">
+                    <div v-if="$slots['footer-actions']" class="flex flex-wrap items-center gap-2">
+                        <slot name="footer-actions" />
+                    </div>
+                    <button type="button" class="ml-auto rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" @click="requestClose">Tutup</button>
                 </footer>
             </section>
         </div>

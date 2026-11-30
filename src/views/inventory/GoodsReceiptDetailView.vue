@@ -1,9 +1,13 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
-import { useRoute, useRouter, RouterLink } from 'vue-router'
+import { ref, computed, watch } from 'vue'
+import { useRoute, RouterLink } from 'vue-router'
 import BaseBreadcrumb from '../../components/ui/BaseBreadcrumb.vue'
+import BaseButton from '../../components/ui/BaseButton.vue'
 import GoodsReceiptHandoverModal from '../../components/inventory/GoodsReceiptHandoverModal.vue'
+import { useAuthStore } from '../../stores/auth.js'
 import { getGoodsReceiptDetail } from '../../services/inventoryServices.js'
+import { extractApiError } from '../../services/stockInventoryServices.js'
+import { isActiveInternalEmployee } from '../../utils/purchaseOrderDestination.js'
 import {
     Boxes,
     Package,
@@ -12,23 +16,40 @@ import {
     Truck,
     CheckCircle2,
     AlertTriangle,
+    Lock,
     Receipt,
     Paperclip,
     ExternalLink,
     FileCheck,
     Clock,
     User,
+    RefreshCw,
     Check
 } from '@lucide/vue'
 
 const route = useRoute()
-const router = useRouter()
+const authStore = useAuthStore()
 
 const isLoading = ref(true)
+const loadError = ref('')
+const errorStatus = ref(null)
 const receipt = ref(null)
+let detailRequestToken = 0
 
 // Handover Modal State
 const showHandoverModal = ref(false)
+
+const activeCompanyId = computed(() =>
+    (authStore.user?.employee ?? authStore.profile)?.company_id
+    ?? (authStore.user?.employee ?? authStore.profile)?.company?.id
+    ?? ''
+)
+const contextSignature = computed(() =>
+    `${authStore.user?.id ?? 'anon'}:${activeCompanyId.value}:${authStore.user?.account_type ?? ''}`
+)
+const hasAccess = computed(() =>
+    Boolean(authStore.isAuthenticated) && isActiveInternalEmployee(authStore)
+)
 
 // Summary metrics
 const metrics = computed(() => {
@@ -80,15 +101,40 @@ const statusBadge = computed(() => {
 })
 
 const fetchDetail = async () => {
+    const token = ++detailRequestToken
+    const reqId = route.params.id
+    const reqContext = contextSignature.value
+    loadError.value = ''
+    errorStatus.value = null
+
+    if (!hasAccess.value) {
+        receipt.value = null
+        isLoading.value = false
+        errorStatus.value = 403
+        loadError.value = 'Akses ditolak. Detail penerimaan barang hanya tersedia untuk pegawai internal aktif.'
+        return
+    }
+
     isLoading.value = true
     try {
-        const id = route.params.id
-        const res = await getGoodsReceiptDetail(id)
+        const res = await getGoodsReceiptDetail(reqId)
+        if (token !== detailRequestToken || String(reqId) !== String(route.params.id) || reqContext !== contextSignature.value) {
+            return
+        }
         receipt.value = res.data || res
     } catch (err) {
+        if (token !== detailRequestToken || String(reqId) !== String(route.params.id) || reqContext !== contextSignature.value) {
+            return
+        }
         console.error('Failed to load goods receipt detail:', err)
+        receipt.value = null
+        const parsed = extractApiError(err, 'Gagal memuat detail penerimaan barang.')
+        errorStatus.value = parsed.status
+        loadError.value = parsed.message
     } finally {
-        isLoading.value = false
+        if (token === detailRequestToken) {
+            isLoading.value = false
+        }
     }
 }
 
@@ -101,9 +147,15 @@ const printDocument = () => {
     window.print()
 }
 
-onMounted(() => {
-    fetchDetail()
-})
+watch(
+    () => [route.params.id, contextSignature.value],
+    () => {
+        receipt.value = null
+        showHandoverModal.value = false
+        fetchDetail()
+    },
+    { immediate: true }
+)
 </script>
 
 <template>
@@ -111,7 +163,7 @@ onMounted(() => {
         <!-- 1. Breadcrumb -->
         <BaseBreadcrumb 
             :items="[
-                { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+                { label: 'Inventory', to: { name: 'user.inventory' } },
                 { label: 'Penerimaan Barang', to: { name: 'user.inventory.goods-receipts' } },
                 { label: receipt?.grn_number || 'Detail Penerimaan Barang' }
             ]" 
@@ -122,13 +174,14 @@ onMounted(() => {
         <div class="flex items-center justify-between gap-4">
             <RouterLink
                 :to="{ name: 'user.inventory.goods-receipts' }"
-                class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-blue-600 transition-colors"
+                class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-[#014BAA] transition-colors"
             >
                 <ArrowLeft class="w-4 h-4" />
                 Kembali ke Daftar Penerimaan Barang
             </RouterLink>
 
             <button
+                v-if="receipt && hasAccess"
                 type="button"
                 @click="printDocument"
                 class="px-3.5 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg shadow-2xs transition-colors flex items-center gap-2 cursor-pointer"
@@ -138,10 +191,27 @@ onMounted(() => {
             </button>
         </div>
 
+        <!-- Forbidden State -->
+        <div v-if="!hasAccess || errorStatus === 403" class="bg-rose-50 border border-rose-200 rounded-2xl p-8 text-center space-y-2">
+            <Lock class="w-8 h-8 text-rose-600 mx-auto" />
+            <h1 class="text-base font-semibold text-rose-900">Akses Detail Penerimaan Barang Ditolak</h1>
+            <p class="text-sm text-rose-700">{{ loadError || 'Anda tidak memiliki izin melihat detail penerimaan barang ini.' }}</p>
+        </div>
+
         <!-- Loading State -->
-        <div v-if="isLoading" class="bg-white border border-slate-200 rounded-xl p-16 text-center shadow-2xs">
-            <div class="w-8 h-8 border-3 border-blue-600 border-t-transparent rounded-full animate-spin mx-auto mb-3"></div>
+        <div v-else-if="isLoading" class="bg-white border border-slate-200 rounded-xl p-16 text-center shadow-2xs">
+            <div class="w-8 h-8 border-3 border-[#014BAA] border-t-transparent rounded-full animate-spin mx-auto mb-3"></div>
             <p class="text-sm font-semibold text-slate-700">Memuat detail surat jalan & inspeksi fisik...</p>
+        </div>
+
+        <!-- Error State -->
+        <div v-else-if="loadError" role="alert" class="bg-rose-50 border border-rose-200 rounded-2xl p-6 text-center space-y-3">
+            <AlertTriangle class="w-7 h-7 text-rose-600 mx-auto" />
+            <p class="text-sm font-medium text-rose-900">{{ loadError }}</p>
+            <BaseButton variant="secondary" size="sm" @click="fetchDetail">
+                <RefreshCw class="w-3.5 h-3.5" />
+                <span>Coba Lagi</span>
+            </BaseButton>
         </div>
 
         <!-- Content When Loaded -->

@@ -143,48 +143,51 @@ const ROUTE_BREADCRUMBS = {
         { label: 'Permohonan Pembayaran', to: { name: 'user.finance.payment-requests' } },
         { label: 'Riwayat Kas Keluar' }
     ],
+    'user.inventory': [
+        { label: 'Gudang & Persediaan (Inventory)' }
+    ],
     'user.inventory.goods-receipts': [
-        { label: 'Inventory' },
+        { label: 'Inventory', to: { name: 'user.inventory' } },
         { label: 'Penerimaan Barang (Goods Receipts)' }
     ],
     'user.inventory.goods-receipts.detail': [
-        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Inventory', to: { name: 'user.inventory' } },
         { label: 'Penerimaan Barang', to: { name: 'user.inventory.goods-receipts' } },
         { label: 'Detail Penerimaan Barang' }
     ],
     'user.inventory.stock': [
-        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Inventory', to: { name: 'user.inventory' } },
         { label: 'Stok Gudang' }
     ],
     'user.inventory.stock.opening-balances.create': [
-        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Inventory', to: { name: 'user.inventory' } },
         { label: 'Stok Gudang', to: { name: 'user.inventory.stock', query: { tab: 'opening-balances' } } },
         { label: 'Buat Saldo Awal Stok' }
     ],
     'user.inventory.stock.opening-balances.edit': [
-        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Inventory', to: { name: 'user.inventory' } },
         { label: 'Stok Gudang', to: { name: 'user.inventory.stock', query: { tab: 'opening-balances' } } },
         { label: 'Ubah Draft Saldo Awal' }
     ],
     'user.inventory.stock.transfers.create': [
-        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Inventory', to: { name: 'user.inventory' } },
         { label: 'Stok Gudang', to: { name: 'user.inventory.stock', query: { tab: 'balances' } } },
         { label: 'Transfer Stok Dalam Gudang' }
     ],
     'user.inventory.po-goods-receipts.record': [
-        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Inventory', to: { name: 'user.inventory' } },
         { label: 'Catat Penerimaan Barang PO' }
     ],
     'user.inventory.po-goods-receipts.detail': [
-        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Inventory', to: { name: 'user.inventory' } },
         { label: 'Detail Goods Receipt PO' }
     ],
     'user.inventory.exim.customs-queue': [
-        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Inventory', to: { name: 'user.inventory' } },
         { label: 'Antrean BC Exim' }
     ],
     'user.inventory.qc.queue': [
-        { label: 'Inventory', to: { name: 'user.inventory.goods-receipts' } },
+        { label: 'Inventory', to: { name: 'user.inventory' } },
         { label: 'Antrean Inspeksi QC' }
     ],
 

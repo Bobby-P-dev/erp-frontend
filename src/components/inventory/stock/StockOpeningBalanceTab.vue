@@ -3,6 +3,8 @@ import { ref, computed, watch, onMounted, nextTick } from 'vue'
 import { RouterLink } from 'vue-router'
 import { Plus, Eye, Pencil, RefreshCw, AlertCircle, Lock, ClipboardList, CheckCircle2 } from '@lucide/vue'
 import BaseTable from '../../ui/BaseTable.vue'
+import TableDocumentCell from '../../ui/TableDocumentCell.vue'
+import StatusBadge from '../../ui/StatusBadge.vue'
 import Pagination from '../../ui/Pagination.vue'
 import BaseButton from '../../ui/BaseButton.vue'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../ui/dialog'
@@ -39,11 +41,11 @@ const canManage = computed(() => hasStockPermission(authStore, STOCK_PERMISSIONS
 const canPost = computed(() => hasStockPermission(authStore, STOCK_PERMISSIONS.openingBalancePost))
 
 const columns = [
-    { key: 'reference', label: 'Referensi & Gudang', minWidth: '220px' },
+    { key: 'reference', label: 'Referensi & Gudang', minWidth: '230px' },
     { key: 'cutover_date', label: 'Tanggal Cutover', minWidth: '140px' },
-    { key: 'status', label: 'Status & Versi', minWidth: '150px', align: 'center', class: 'text-center' },
+    { key: 'status', label: 'Status & Versi', minWidth: '150px' },
     { key: 'posting', label: 'Posting Ledger', minWidth: '170px' },
-    { key: 'actions', label: 'Aksi', minWidth: '210px', align: 'center', class: 'text-center' },
+    { key: 'actions', label: 'Aksi', minWidth: '210px', align: 'right', class: 'text-right' },
 ]
 
 const selectedStatus = ref('')
@@ -192,10 +194,10 @@ onMounted(() => {
 </script>
 
 <template>
-    <div class="space-y-4">
+    <div class="flex min-w-0 flex-col">
         <!-- Toolbar -->
-        <div class="bg-white rounded-2xl border border-slate-200/80 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
-            <div class="flex items-center gap-2">
+        <div class="p-5 border-b border-slate-100 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-2" role="group" aria-label="Filter status saldo awal">
                 <button
                     v-for="tab in [
                         { id: '', label: 'Semua Status' },
@@ -206,24 +208,34 @@ onMounted(() => {
                     type="button"
                     @click="selectedStatus = tab.id"
                     :disabled="!canRead"
-                    class="px-3.5 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer disabled:opacity-50"
+                    class="px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-50"
                     :class="selectedStatus === tab.id
-                        ? 'bg-blue-600 text-white border-blue-600'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'"
+                        ? 'bg-[#014BAA] text-white border-[#014BAA]'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-800'"
                 >
                     {{ tab.label }}
                 </button>
             </div>
 
-            <div class="flex items-center gap-2">
-                <BaseButton v-if="canRead" variant="secondary" size="sm" @click="fetchList(pagination.current_page)" :disabled="loading">
+            <div class="flex items-center justify-between sm:justify-end gap-2.5">
+                <span v-if="canRead" class="text-xs text-slate-500 tabular-nums whitespace-nowrap" aria-live="polite">
+                    {{ pagination.total }} dokumen
+                </span>
+                <button
+                    v-if="canRead"
+                    type="button"
+                    @click="fetchList(pagination.current_page)"
+                    :disabled="loading"
+                    class="p-2 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg border border-slate-200 transition-colors cursor-pointer disabled:opacity-50"
+                    title="Muat ulang saldo awal"
+                    aria-label="Muat ulang saldo awal"
+                >
                     <RefreshCw class="w-4 h-4" :class="{ 'animate-spin': loading }" />
-                    <span>Muat Ulang</span>
-                </BaseButton>
+                </button>
                 <RouterLink
                     v-if="canManage"
                     :to="{ name: 'user.inventory.stock.opening-balances.create', query: { company_id: companyId } }"
-                    class="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold shadow-xs transition-colors"
+                    class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#014BAA] hover:bg-[#013C89] text-white text-xs sm:text-sm font-medium transition-colors"
                 >
                     <Plus class="w-4 h-4" />
                     <span>Buat Saldo Awal</span>
@@ -232,106 +244,130 @@ onMounted(() => {
         </div>
 
         <!-- Forbidden State -->
-        <div v-if="!canRead || errorState.status === 403" class="bg-amber-50 border border-amber-200 rounded-2xl p-6 text-center space-y-2">
-            <Lock class="w-7 h-7 text-amber-700 mx-auto" />
-            <p class="text-sm font-bold text-amber-900">Izin Baca Saldo Awal Diperlukan</p>
-            <p class="text-xs text-amber-800">
+        <div v-if="!canRead || errorState.status === 403" class="p-8 text-center space-y-2">
+            <div class="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200/80 flex items-center justify-center mx-auto">
+                <Lock class="w-5 h-5 text-amber-700" />
+            </div>
+            <p class="text-sm font-medium text-amber-900">Izin Baca Saldo Awal Diperlukan</p>
+            <p class="text-xs text-amber-800 max-w-md mx-auto">
                 {{ errorState.message || 'Akun Anda tidak memiliki izin stock-opening-balances.read untuk melihat daftar dokumen saldo awal.' }}
             </p>
         </div>
 
-        <div v-else-if="errorState.message" class="bg-rose-50 border border-rose-200 rounded-2xl p-5 flex items-center justify-between gap-4">
+        <div v-else-if="errorState.message" class="m-5 bg-rose-50 border border-rose-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
             <div class="flex items-center gap-3 text-rose-800 text-sm">
-                <AlertCircle class="w-5 h-5 shrink-0 text-rose-600" />
+                <AlertCircle class="w-4 h-4 shrink-0 text-rose-600" />
                 <span>{{ errorState.message }}</span>
             </div>
             <BaseButton variant="secondary" size="sm" @click="fetchList(pagination.current_page)">Coba Lagi</BaseButton>
         </div>
 
         <!-- Table -->
-        <div v-else class="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
-            <BaseTable :columns="columns">
-                <tr v-if="loading">
-                    <td colspan="5" class="px-6 py-12 text-center text-sm text-slate-500">
-                        <div class="inline-flex items-center gap-2 font-medium">
-                            <RefreshCw class="w-4 h-4 animate-spin text-blue-600" />
-                            <span>Memuat daftar saldo awal...</span>
-                        </div>
-                    </td>
-                </tr>
+        <template v-else>
+            <BaseTable :columns="columns" min-width="880px" label="Daftar dokumen saldo awal" :busy="loading">
+                <!-- Loading Skeleton -->
+                <template v-if="loading">
+                    <tr v-for="n in 5" :key="n" class="animate-pulse">
+                        <td>
+                            <div class="h-4 w-36 rounded bg-slate-200" />
+                            <div class="mt-2 h-3 w-44 rounded bg-slate-100" />
+                        </td>
+                        <td><div class="h-4 w-24 rounded bg-slate-200" /></td>
+                        <td><div class="h-5 w-24 rounded-full bg-slate-200" /></td>
+                        <td>
+                            <div class="h-4 w-28 rounded bg-slate-200" />
+                            <div class="mt-2 h-3 w-24 rounded bg-slate-100" />
+                        </td>
+                        <td class="text-right"><div class="ml-auto h-7 w-28 rounded-lg bg-slate-200" /></td>
+                    </tr>
+                </template>
 
+                <!-- Empty State -->
                 <tr v-else-if="rows.length === 0">
-                    <td colspan="5" class="px-6 py-12 text-center">
-                        <div class="flex flex-col items-center justify-center max-w-md mx-auto text-slate-500 space-y-2">
-                            <ClipboardList class="w-7 h-7 text-slate-400" />
-                            <p class="text-sm font-bold text-slate-800">Belum Ada Dokumen Saldo Awal</p>
-                            <p class="text-xs text-slate-500">Catat hasil hitung fisik sebagai draft lalu tinjau sebelum memposting ke ledger.</p>
+                    <td colspan="5" class="py-14 text-center">
+                        <div class="flex flex-col items-center justify-center max-w-sm mx-auto">
+                            <div class="w-12 h-12 rounded-2xl bg-slate-50 border border-slate-200/80 flex items-center justify-center mb-3">
+                                <ClipboardList class="w-6 h-6 text-slate-400" />
+                            </div>
+                            <h3 class="text-sm font-medium text-slate-900">Belum ada dokumen saldo awal</h3>
+                            <p class="text-xs text-slate-500 mt-1">
+                                Catat hasil hitung fisik sebagai draft lalu tinjau sebelum memposting ke ledger.
+                            </p>
                         </div>
                     </td>
                 </tr>
 
-                <tr v-else v-for="row in rows" :key="row.id" class="hover:bg-slate-50/80 transition-colors">
-                    <td class="px-6 py-4">
-                        <div class="text-sm font-bold font-mono text-slate-900">{{ row.reference }}</div>
-                        <div class="text-xs text-slate-500 mt-0.5">{{ warehouseLabel(row.warehouse_id) }}</div>
+                <!-- Rows -->
+                <tr v-else v-for="row in rows" :key="row.id">
+                    <td>
+                        <TableDocumentCell
+                            :number="row.reference"
+                            :description="warehouseLabel(row.warehouse_id)"
+                            @open="openReviewDialog(row.id)"
+                        />
                     </td>
 
-                    <td class="px-6 py-4 text-sm font-medium text-slate-800 whitespace-nowrap">
+                    <td class="text-sm text-slate-700 tabular-nums whitespace-nowrap">
                         {{ formatDate(row.cutover_date) }}
                     </td>
 
-                    <td class="px-6 py-4 text-center whitespace-nowrap">
-                        <span
-                            class="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold border"
-                            :class="row.status === 'posted'
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                : 'bg-amber-50 text-amber-800 border-amber-200'"
-                        >
-                            {{ row.status === 'posted' ? 'Posted' : 'Draft' }} • v{{ row.version }}
-                        </span>
+                    <td class="whitespace-nowrap">
+                        <StatusBadge
+                            :variant="row.status === 'posted' ? 'emerald' : 'amber'"
+                            :label="`${row.status === 'posted' ? 'Posted' : 'Draft'} · v${row.version}`"
+                            size="sm"
+                            :dot="false"
+                        />
                     </td>
 
-                    <td class="px-6 py-4 text-xs text-slate-700">
+                    <td>
                         <template v-if="row.stock_posting_id">
-                            <div class="font-mono font-bold text-slate-900">Posting #{{ row.stock_posting_id }}</div>
-                            <div class="text-slate-500 mt-0.5">{{ formatDateTime(row.posted_at) }}</div>
+                            <div class="text-sm font-medium text-slate-900 tabular-nums">Posting #{{ row.stock_posting_id }}</div>
+                            <div class="text-xs text-slate-500 mt-0.5 tabular-nums">{{ formatDateTime(row.posted_at) }}</div>
                         </template>
-                        <span v-else class="text-slate-400">Belum diposting</span>
+                        <span v-else class="text-xs text-slate-400">Belum diposting</span>
                     </td>
 
-                    <td class="px-6 py-4 text-center whitespace-nowrap">
-                        <div class="inline-flex items-center gap-2">
+                    <td class="text-right whitespace-nowrap">
+                        <div class="inline-flex items-center justify-end gap-2">
                             <RouterLink
                                 v-if="row.status === 'draft' && canManage"
                                 :to="{ name: 'user.inventory.stock.opening-balances.edit', params: { id: row.id }, query: { company_id: companyId } }"
-                                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-white text-slate-700 border border-slate-300 hover:bg-slate-50 transition-colors"
+                                class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 transition-colors"
                             >
                                 <Pencil class="w-3.5 h-3.5" />
                                 <span>Ubah</span>
                             </RouterLink>
 
-                            <BaseButton
-                                :variant="row.status === 'draft' && canPost ? 'primary' : 'secondary'"
-                                size="xs"
+                            <button
+                                type="button"
                                 @click="openReviewDialog(row.id)"
+                                class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer"
+                                :class="row.status === 'draft' && canPost
+                                    ? 'bg-[#014BAA] hover:bg-[#013C89] text-white'
+                                    : 'bg-white text-slate-700 hover:text-[#014BAA] hover:bg-blue-50/70 border border-slate-200'"
                             >
                                 <Eye class="w-3.5 h-3.5" />
                                 <span>{{ row.status === 'draft' && canPost ? 'Tinjau & Posting' : 'Lihat Detail' }}</span>
-                            </BaseButton>
+                            </button>
                         </div>
                     </td>
                 </tr>
             </BaseTable>
 
+            <div class="flex items-center justify-end border-t border-slate-100 bg-slate-50/40 px-5 py-2 text-[11px] text-slate-500 lg:hidden">
+                Geser tabel ke samping untuk melihat seluruh kolom
+            </div>
+
             <Pagination :pagination="pagination" @change-page="fetchList" />
-        </div>
+        </template>
 
         <!-- Review & Post Dialog -->
         <Dialog :open="reviewOpen" @update:open="(val) => { if (!posting) reviewOpen = val }">
             <DialogContent class="sm:max-w-3xl max-h-[85vh] overflow-y-auto p-6 bg-white">
                 <div class="space-y-4">
                     <div class="pr-8">
-                        <DialogTitle class="text-lg font-extrabold text-slate-900">
+                        <DialogTitle class="text-lg font-semibold text-slate-900">
                             {{ reviewDoc?.status === 'draft' ? 'Tinjau & Posting Saldo Awal' : 'Detail Saldo Awal Terposting' }}
                         </DialogTitle>
                         <DialogDescription class="text-xs text-slate-500 mt-0.5">
@@ -340,7 +376,7 @@ onMounted(() => {
                     </div>
 
                     <div v-if="reviewLoading" class="py-10 text-center text-sm text-slate-500">
-                        <RefreshCw class="w-5 h-5 animate-spin text-blue-600 mx-auto mb-2" />
+                        <RefreshCw class="w-5 h-5 animate-spin text-[#014BAA] mx-auto mb-2" />
                         <span>Memuat detail dokumen...</span>
                     </div>
 
@@ -356,20 +392,20 @@ onMounted(() => {
 
                         <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs">
                             <div>
-                                <div class="text-slate-500 font-semibold">Referensi</div>
-                                <div class="font-mono font-bold text-slate-900 mt-0.5">{{ reviewDoc.reference }}</div>
+                                <div class="text-slate-500 font-medium">Referensi</div>
+                                <div class="font-semibold text-slate-900 mt-0.5">{{ reviewDoc.reference }}</div>
                             </div>
                             <div>
-                                <div class="text-slate-500 font-semibold">Gudang</div>
-                                <div class="font-bold text-slate-900 mt-0.5">{{ warehouseLabel(reviewDoc.warehouse_id) }}</div>
+                                <div class="text-slate-500 font-medium">Gudang</div>
+                                <div class="font-semibold text-slate-900 mt-0.5">{{ warehouseLabel(reviewDoc.warehouse_id) }}</div>
                             </div>
                             <div>
-                                <div class="text-slate-500 font-semibold">Tanggal Cutover</div>
-                                <div class="font-bold text-slate-900 mt-0.5">{{ formatDate(reviewDoc.cutover_date) }}</div>
+                                <div class="text-slate-500 font-medium">Tanggal Cutover</div>
+                                <div class="font-semibold text-slate-900 mt-0.5 tabular-nums">{{ formatDate(reviewDoc.cutover_date) }}</div>
                             </div>
                             <div>
-                                <div class="text-slate-500 font-semibold">Status & Versi</div>
-                                <div class="font-bold text-slate-900 mt-0.5">
+                                <div class="text-slate-500 font-medium">Status & Versi</div>
+                                <div class="font-semibold text-slate-900 mt-0.5">
                                     {{ reviewDoc.status === 'posted' ? 'Posted' : 'Draft' }} (v{{ reviewDoc.version }})
                                 </div>
                             </div>
@@ -386,15 +422,15 @@ onMounted(() => {
                         <div class="overflow-x-auto rounded-xl border border-slate-200">
                             <table class="w-full text-left text-xs border-collapse">
                                 <thead>
-                                    <tr class="bg-slate-50 border-b border-slate-200 text-slate-700">
-                                        <th class="px-4 py-3 font-bold">Barang</th>
-                                        <th class="px-4 py-3 font-bold">Lokasi</th>
-                                        <th class="px-4 py-3 text-right font-bold">Kuantitas Hitung Fisik</th>
+                                    <tr class="bg-slate-50 border-b border-slate-200 text-slate-600">
+                                        <th class="px-4 py-3 font-medium">Barang</th>
+                                        <th class="px-4 py-3 font-medium">Lokasi</th>
+                                        <th class="px-4 py-3 text-right font-medium">Kuantitas Hitung Fisik</th>
                                     </tr>
                                 </thead>
                                 <tbody class="divide-y divide-slate-100">
                                     <tr v-for="line in reviewDoc.lines || []" :key="line.id">
-                                        <td class="px-4 py-3 font-bold text-slate-900">
+                                        <td class="px-4 py-3 font-medium text-slate-900">
                                             {{ formatEntityLabel(line.item || { id: line.item_id }, 'Barang') }}
                                         </td>
                                         <td class="px-4 py-3 text-slate-700">
@@ -403,7 +439,7 @@ onMounted(() => {
                                                 {{ formatLocationType(line.location.type) }}
                                             </div>
                                         </td>
-                                        <td class="px-4 py-3 text-right font-mono font-extrabold text-slate-900 whitespace-nowrap">
+                                        <td class="px-4 py-3 text-right font-medium tabular-nums text-slate-900 whitespace-nowrap">
                                             {{ formatStockQuantity(line.quantity, line.unit?.code || '') }}
                                         </td>
                                     </tr>
