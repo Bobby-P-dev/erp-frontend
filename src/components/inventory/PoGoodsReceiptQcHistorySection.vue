@@ -12,9 +12,29 @@ const props = defineProps({
     releaseRecoveries: { type: Object, default: () => ({}) },
     qcResultRecoveries: { type: Object, default: () => ({}) },
     qcTransferRecoveries: { type: Object, default: () => ({}) },
+    supplierReturnsSummary: {
+        type: Object,
+        default: () => ({ byQcResultId: {}, activeCount: 0, activeReturnNumbers: [] }),
+    },
+    supplierReturnsGuardStatus: {
+        type: String,
+        default: 'ready', // 'idle' | 'loading' | 'ready' | 'error'
+    },
+    supplierReturnsGuardError: {
+        type: String,
+        default: '',
+    },
 })
 
-const emit = defineEmits(['reverse-release', 'reverse-qc-result', 'reverse-qc-transfer'])
+function activeReturnsForQcResult(qcResultId) {
+    return props.supplierReturnsSummary?.byQcResultId?.[Number(qcResultId)] || null
+}
+
+function isQcResultReversalHeldByGuard(qcResultId) {
+    return Boolean(activeReturnsForQcResult(qcResultId)?.activeCount) || props.supplierReturnsGuardStatus !== 'ready'
+}
+
+const emit = defineEmits(['reverse-release', 'reverse-qc-result', 'reverse-qc-transfer', 'retry-supplier-returns-guard'])
 
 const stockReleases = computed(() => (Array.isArray(props.receipt?.stock_releases) ? props.receipt.stock_releases : []))
 const qcResults = computed(() => (Array.isArray(props.receipt?.qc_results) ? props.receipt.qc_results : []))
@@ -213,6 +233,27 @@ function destLocLabel(rel) {
             </div>
 
             <div
+                v-if="supplierReturnsGuardStatus === 'error'"
+                role="alert"
+                class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 flex flex-wrap items-center justify-between gap-2"
+            >
+                <div class="flex items-start gap-2">
+                    <AlertTriangle class="size-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                        {{ supplierReturnsGuardError || 'Status retur supplier aktif gagal dimuat. Pembalikan Hasil QC ditahan hingga pemeriksaan berhasil.' }}
+                    </span>
+                </div>
+                <button
+                    type="button"
+                    class="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100 cursor-pointer"
+                    @click="emit('retry-supplier-returns-guard')"
+                >
+                    <RefreshCw class="size-3.5" />
+                    <span>Muat Ulang Status Retur</span>
+                </button>
+            </div>
+
+            <div
                 v-if="qcResults.length === 0"
                 class="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-5 text-center text-xs text-slate-500"
             >
@@ -263,12 +304,36 @@ function destLocLabel(rel) {
                         <button
                             v-else-if="canReverseQcResult && res.status === 'posted'"
                             type="button"
-                            class="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 cursor-pointer"
+                            :disabled="isQcResultReversalHeldByGuard(res.id)"
+                            class="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                             @click="emit('reverse-qc-result', res)"
                         >
                             <RotateCcw class="size-3.5" />
-                            <span>Balikkan Hasil QC</span>
+                            <span>
+                                {{
+                                    activeReturnsForQcResult(res.id)?.activeCount
+                                        ? 'Ditahan (Retur Aktif)'
+                                        : supplierReturnsGuardStatus === 'error'
+                                            ? 'Ditahan (Guard Retur Gagal)'
+                                            : supplierReturnsGuardStatus !== 'ready'
+                                                ? 'Memeriksa Retur Aktif…'
+                                                : 'Balikkan Hasil QC'
+                                }}
+                            </span>
                         </button>
+                    </div>
+
+                    <div
+                        v-if="activeReturnsForQcResult(res.id)?.activeCount"
+                        class="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 space-y-0.5"
+                    >
+                        <p class="font-semibold">
+                            Terkait Retur Supplier Aktif ({{ activeReturnsForQcResult(res.id).activeReturnNumbers.join(', ') }})
+                            · Total diretur: {{ activeReturnsForQcResult(res.id).totalReturnedQuantity }}
+                        </p>
+                        <p>
+                            Pembalikan Hasil QC &amp; GR PO ditahan selama dokumen retur supplier aktif masih ada. Balikkan dokumen retur supplier terkait terlebih dahulu.
+                        </p>
                     </div>
 
                     <div class="divide-y divide-slate-100 rounded-lg border border-slate-100 bg-slate-50/70">

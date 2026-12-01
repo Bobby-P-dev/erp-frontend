@@ -16,6 +16,9 @@ export const SOURCE_TYPE_LABELS = {
     stock_reversal: 'Pembalikan Stok',
     po_goods_receipt: 'Penerimaan PO',
     po_goods_receipt_stock_release: 'Pelepasan Stok PO',
+    goods_receipt_qc_transfer: 'Transfer Karantina QC',
+    goods_receipt_qc_result: 'Hasil Inspeksi QC',
+    goods_receipt_supplier_return: 'Retur Supplier',
 }
 
 /**

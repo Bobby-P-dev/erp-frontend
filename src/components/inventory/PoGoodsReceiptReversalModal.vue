@@ -1,6 +1,6 @@
 <script setup>
-import { ref, computed, watch, onBeforeUnmount } from 'vue'
-import { RotateCcw, AlertTriangle, RefreshCw, X } from '@lucide/vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { RotateCcw, AlertTriangle, RefreshCw, X, Info, ShieldAlert } from '@lucide/vue'
 import BaseButton from '../ui/BaseButton.vue'
 import { useAuthStore } from '../../stores/auth.js'
 import {
@@ -8,23 +8,38 @@ import {
     reverseGoodsReceiptStockRelease,
     reverseGoodsReceiptQcTransfer,
     reverseGoodsReceiptQcResult,
+    reverseGoodsReceiptSupplierReturn,
+    getGoodsReceiptSupplierReturn,
 } from '../../services/poGoodsReceiptServices.js'
 import { extractApiError } from '../../services/stockInventoryServices.js'
 import { generateUuidV4 } from '../../utils/uuid.js'
 import {
     isUncertainOutcome,
     isValidReversalDocument,
+    isValidSupplierReturnReversalDocument,
     savePendingActionSnapshot,
     loadPendingActionSnapshot,
     clearPendingActionSnapshot,
+    coordinateSupplierReturnReversalSubmit,
+    finalizeConfirmedSupplierReturnReversalSnapshot,
+    clearVerifiedCrossTabPendingActionSnapshot,
+    isWebLocksSupported,
+    migrateLegacyCrossTabSnapshot,
+    inspectCrossTabPendingActionSnapshot,
+    readCrossTabConfirmedMarker,
+    broadcastCrossTabActionEvent,
+    subscribeCrossTabActionEvents,
+    PO_GR_ACTION_SNAPSHOT_PREFIX,
+    PO_GR_CONFIRMED_MARKER_PREFIX,
 } from '../../utils/poGoodsReceipt.js'
 import { showToast } from '../../utils/swal.js'
 
 const props = defineProps({
     open: { type: Boolean, default: false },
-    mode: { type: String, default: 'release' }, // 'putaway' | 'release' | 'qc_result' | 'qc_transfer' | 'receipt'
+    mode: { type: String, default: 'release' }, // 'putaway' | 'release' | 'qc_result' | 'qc_transfer' | 'receipt' | 'supplier_return'
     companyId: { type: [Number, String], required: true },
     targetId: { type: [Number, String], default: null },
+    receiptId: { type: [Number, String], default: null },
     targetLabel: { type: String, default: '' },
     recoveryInfo: { type: Object, default: null },
 })
@@ -33,19 +48,32 @@ const emit = defineEmits(['update:open', 'reversed', 'reload-detail'])
 const authStore = useAuthStore()
 
 const reason = ref('')
+const quarantinePhysicalConfirmed = ref(false)
 const submitting = ref(false)
 const fieldErrors = ref({})
 const generalError = ref('')
 const pendingSnapshot = ref(null)
 const uncertainOutcome = ref(false)
+const webLocksAvailable = ref(isWebLocksSupported())
+const storageIntegrityError = ref('')
+const loadedConfirmedMarker = ref(null)
+const crossTabNotice = ref('')
+const reconciling = ref(false)
 
 let isComponentMounted = true
 let submitContextToken = 0
+let reconcileToken = 0
 const inFlightRequestIds = new Set()
+let stopCrossTabChannel = null
 
 onBeforeUnmount(() => {
     isComponentMounted = false
     submitContextToken++
+    reconcileToken++
+    if (typeof stopCrossTabChannel === 'function') stopCrossTabChannel()
+    if (typeof window !== 'undefined') {
+        window.removeEventListener('storage', handleStorageEvent)
+    }
 })
 
 const modeConfig = computed(() => {
@@ -77,8 +105,20 @@ const modeConfig = computed(() => {
                 description:
                     'Pembalikan pengajuan QC akan mengembalikan stok dan alokasi dari lokasi Quality Control ke lokasi Penerimaan asal. Wajib dilakukan setelah seluruh hasil QC terkait dibalikkan.',
                 expectedStatuses: ['reversed'],
+                isCrossTabManaged: false,
                 execute: (companyId, resourceId, payload) =>
                     reverseGoodsReceiptQcTransfer(companyId, resourceId, payload),
+            }
+        case 'supplier_return':
+            return {
+                kind: 'reverse_supplier_return',
+                title: 'Balikkan Retur Supplier ke Karantina',
+                description:
+                    'Pembalikan retur supplier akan mengembalikan stok dan alokasi gagal QC ke lokasi Karantina asal serta mencatat pembalikan di ledger stok.',
+                expectedStatuses: ['reversed'],
+                isCrossTabManaged: true,
+                execute: (companyId, resourceId, payload) =>
+                    reverseGoodsReceiptSupplierReturn(companyId, resourceId, payload),
             }
         case 'receipt':
             return {
@@ -87,6 +127,7 @@ const modeConfig = computed(() => {
                 description:
                     'Pembalikan GR PO akan membatalkan status GR (histori tetap terjaga), membalikkan saldo Penerimaan, mengembalikan kuota kiriman/lot, dan menyinkronkan progres PO. Seluruh putaway/pelepasan dan dokumen QC aktif wajib dibalikkan terlebih dahulu.',
                 expectedStatuses: ['cancelled'],
+                isCrossTabManaged: false,
                 execute: (companyId, resourceId, payload) =>
                     reversePoGoodsReceipt(companyId, resourceId, payload),
             }
@@ -97,11 +138,14 @@ const modeConfig = computed(() => {
                 description:
                     'Pembalikan pelepasan akan mengurangi saldo Bahan Baku, mengembalikan stok ke lokasi Penerimaan asal sebagai stok tertahan, dan menjaga snapshot BC serta progres PO.',
                 expectedStatuses: ['reversed'],
+                isCrossTabManaged: false,
                 execute: (companyId, resourceId, payload) =>
                     reverseGoodsReceiptStockRelease(companyId, resourceId, payload),
             }
     }
 })
+
+const isSupplierReturnMode = computed(() => props.mode === 'supplier_return')
 
 const recoveryContext = computed(() => ({
     kind: modeConfig.value.kind,
@@ -116,23 +160,205 @@ const description = computed(() => modeConfig.value.description)
 const hasReloadableValidationError = computed(() => Boolean(
     fieldErrors.value.source_location_id
     || fieldErrors.value.destination_location_id
+    || fieldErrors.value.quarantine_location_id
+    || fieldErrors.value.supplier_return
     || fieldErrors.value.qc_result
     || fieldErrors.value.qc_transfer
     || fieldErrors.value.goods_receipt
     || fieldErrors.value.lines
 ))
 
+function syncCrossTabSubscription() {
+    if (typeof stopCrossTabChannel === 'function') {
+        stopCrossTabChannel()
+        stopCrossTabChannel = null
+    }
+    if (!props.open || !isSupplierReturnMode.value || !recoveryContext.value.resourceId) return
+    stopCrossTabChannel = subscribeCrossTabActionEvents(recoveryContext.value, (evPayload) => {
+        if (!isComponentMounted || !props.open || !isSupplierReturnMode.value || !evPayload) return
+        const inspected = inspectCrossTabPendingActionSnapshot(recoveryContext.value, { migrateLegacy: false })
+        if (inspected.status === 'read_error' || inspected.status === 'corrupt') {
+            storageIntegrityError.value = inspected.error
+            return
+        }
+        if (evPayload.type === 'confirmed') {
+            pendingSnapshot.value = null
+            uncertainOutcome.value = false
+            loadedConfirmedMarker.value = readCrossTabConfirmedMarker(recoveryContext.value)
+            emit('reversed', { id: recoveryContext.value.resourceId, return_number: evPayload.returnNumber || null })
+            emit('update:open', false)
+            return
+        }
+        if ((evPayload.type === 'snapshot_saved' || evPayload.type === 'uncertain') && inspected.status === 'valid' && !submitting.value) {
+            pendingSnapshot.value = inspected.snapshot
+            uncertainOutcome.value = true
+            reason.value = inspected.snapshot.payload.reason || ''
+            quarantinePhysicalConfirmed.value = true
+            crossTabNotice.value = 'Permintaan reversal dengan UUID yang sama aktif di tab lain dan disinkronkan.'
+        }
+    })
+}
+
+function handleStorageEvent(event) {
+    if (!props.open || !isSupplierReturnMode.value || !event?.key) return
+    if (
+        !event.key.startsWith(`${PO_GR_ACTION_SNAPSHOT_PREFIX}:reverse_supplier_return:`)
+        && !event.key.startsWith(`${PO_GR_CONFIRMED_MARKER_PREFIX}:reverse_supplier_return:`)
+    ) {
+        return
+    }
+    const ctxKey = `${PO_GR_ACTION_SNAPSHOT_PREFIX}:reverse_supplier_return:u${Number(recoveryContext.value.userId)}:c${Number(recoveryContext.value.companyId)}:r${Number(recoveryContext.value.resourceId)}`
+    const markerKey = `${PO_GR_CONFIRMED_MARKER_PREFIX}:reverse_supplier_return:u${Number(recoveryContext.value.userId)}:c${Number(recoveryContext.value.companyId)}:r${Number(recoveryContext.value.resourceId)}`
+    if (event.key !== ctxKey && event.key !== markerKey) return
+
+    const inspected = inspectCrossTabPendingActionSnapshot(recoveryContext.value, { migrateLegacy: false })
+    if (inspected.status === 'read_error' || inspected.status === 'corrupt') {
+        storageIntegrityError.value = inspected.error
+        return
+    }
+    if (inspected.status === 'valid' && !submitting.value) {
+        pendingSnapshot.value = inspected.snapshot
+        uncertainOutcome.value = true
+        reason.value = inspected.snapshot.payload.reason || ''
+        quarantinePhysicalConfirmed.value = true
+        crossTabNotice.value = 'Snapshot reversal dari tab lain disinkronkan.'
+    } else if (event.key === markerKey && !submitting.value) {
+        loadedConfirmedMarker.value = readCrossTabConfirmedMarker(recoveryContext.value)
+        emit('reversed', { id: recoveryContext.value.resourceId })
+        emit('update:open', false)
+    }
+}
+
+async function reconcileSupplierReturnOnOpen() {
+    if (!props.open || !isSupplierReturnMode.value || !props.targetId || !props.companyId) return
+    const ctx = { ...recoveryContext.value }
+    const token = ++reconcileToken
+    webLocksAvailable.value = isWebLocksSupported()
+    if (!webLocksAvailable.value) {
+        const localCheck = inspectCrossTabPendingActionSnapshot(ctx)
+        if (localCheck.status === 'valid') {
+            pendingSnapshot.value = localCheck.snapshot
+            uncertainOutcome.value = true
+            reason.value = localCheck.snapshot.payload.reason || ''
+            quarantinePhysicalConfirmed.value = true
+        }
+        return
+    }
+
+    reconciling.value = true
+    try {
+        const migrated = await migrateLegacyCrossTabSnapshot(ctx)
+        if (token !== reconcileToken || !isComponentMounted || !props.open) return
+        if (!migrated.ok) {
+            storageIntegrityError.value = migrated.error
+            if (migrated.snapshot) {
+                pendingSnapshot.value = migrated.snapshot
+                uncertainOutcome.value = true
+                reason.value = migrated.snapshot.payload.reason || ''
+                quarantinePhysicalConfirmed.value = true
+            }
+            return
+        }
+
+        const inspected = inspectCrossTabPendingActionSnapshot(ctx, { migrateLegacy: false })
+        if (inspected.status === 'read_error' || inspected.status === 'corrupt') {
+            storageIntegrityError.value = inspected.error
+            return
+        }
+        loadedConfirmedMarker.value = readCrossTabConfirmedMarker(ctx)
+        if (inspected.status !== 'valid' || !inspected.snapshot?.payload?.client_request_id) return
+
+        const snap = inspected.snapshot
+        pendingSnapshot.value = snap
+        uncertainOutcome.value = true
+        reason.value = snap.payload.reason || ''
+        quarantinePhysicalConfirmed.value = true
+
+        const snapUuid = String(snap.payload.client_request_id).trim().toLowerCase()
+        try {
+            const doc = await getGoodsReceiptSupplierReturn(ctx.companyId, ctx.resourceId)
+            if (token !== reconcileToken || !isComponentMounted || !props.open) return
+            const validConfirmed = isValidSupplierReturnReversalDocument(doc, {
+                companyId: ctx.companyId,
+                supplierReturnId: ctx.resourceId,
+                receiptId: props.receiptId || undefined,
+                clientRequestId: snapUuid,
+            })
+            if (validConfirmed) {
+                const finalized = await finalizeConfirmedSupplierReturnReversalSnapshot(ctx, {
+                    expectedClientRequestId: snapUuid,
+                    receiptId: doc.goods_receipt_id ?? props.receiptId ?? null,
+                    supplierReturnId: doc.id,
+                    returnNumber: doc.return_number ?? null,
+                })
+                if (token !== reconcileToken || !isComponentMounted) return
+                if (!finalized.ok) {
+                    generalError.value = finalized.error
+                    return
+                }
+                broadcastCrossTabActionEvent(ctx, {
+                    type: 'confirmed',
+                    clientRequestId: snapUuid,
+                    supplierReturnId: doc.id,
+                    returnNumber: doc.return_number || null,
+                })
+                pendingSnapshot.value = null
+                uncertainOutcome.value = false
+                loadedConfirmedMarker.value = finalized.marker
+                showToast.success('Reversal Terkonfirmasi', `Pembalikan ${doc.return_number} sudah tercatat dengan UUID asli.`)
+                emit('reversed', doc)
+                emit('update:open', false)
+            }
+        } catch {
+            // Keep snapshot intact on GET error
+        }
+    } finally {
+        if (token === reconcileToken) reconciling.value = false
+    }
+}
+
+onMounted(() => {
+    if (typeof window !== 'undefined') {
+        window.addEventListener('storage', handleStorageEvent)
+    }
+})
+
 watch(
     () => [props.open, props.mode, props.companyId, props.targetId, authStore.user?.id],
     ([isOpen]) => {
         submitContextToken++
+        reconcileToken++
         submitting.value = false
         fieldErrors.value = {}
         generalError.value = ''
         pendingSnapshot.value = null
         uncertainOutcome.value = false
         reason.value = ''
-        if (!isOpen || !props.targetId) return
+        quarantinePhysicalConfirmed.value = false
+        storageIntegrityError.value = ''
+        crossTabNotice.value = ''
+        loadedConfirmedMarker.value = null
+        if (!isOpen || !props.targetId) {
+            if (typeof stopCrossTabChannel === 'function') {
+                stopCrossTabChannel()
+                stopCrossTabChannel = null
+            }
+            return
+        }
+
+        if (isSupplierReturnMode.value) {
+            webLocksAvailable.value = isWebLocksSupported()
+            syncCrossTabSubscription()
+            const snap = loadPendingActionSnapshot(recoveryContext.value)
+            if (snap?.payload) {
+                pendingSnapshot.value = snap
+                uncertainOutcome.value = true
+                reason.value = snap.payload.reason || ''
+                quarantinePhysicalConfirmed.value = true
+            }
+            reconcileSupplierReturnOnOpen()
+            return
+        }
 
         const snap = loadPendingActionSnapshot(recoveryContext.value)
         if (snap?.payload) {
@@ -150,6 +376,10 @@ function closeModal() {
 }
 
 async function executeReverse(payloadToSend, isRetry = false) {
+    if (isSupplierReturnMode.value) {
+        await executeSupplierReturnReverse(payloadToSend, isRetry)
+        return
+    }
     const reqUuid = String(payloadToSend?.client_request_id ?? '').trim().toLowerCase()
     if (submitting.value || !props.targetId || !reqUuid || inFlightRequestIds.has(reqUuid)) return
 
@@ -252,19 +482,206 @@ async function executeReverse(payloadToSend, isRetry = false) {
     }
 }
 
+async function executeSupplierReturnReverse(payloadToSend, isRetry = false) {
+    const reqUuid = String(payloadToSend?.client_request_id ?? '').trim().toLowerCase()
+    if (submitting.value || reconciling.value || !props.targetId || !reqUuid || inFlightRequestIds.has(reqUuid)) return
+
+    const ctx = { ...recoveryContext.value }
+    const token = ++submitContextToken
+    const wasUncertainBeforeAttempt = Boolean(isRetry || uncertainOutcome.value)
+
+    const isOriginContextActive = () =>
+        isComponentMounted
+        && props.open
+        && token === submitContextToken
+        && Number(recoveryContext.value.userId) === Number(ctx.userId)
+        && Number(recoveryContext.value.companyId) === Number(ctx.companyId)
+        && Number(recoveryContext.value.resourceId) === Number(ctx.resourceId)
+        && recoveryContext.value.kind === ctx.kind
+        && (
+            !pendingSnapshot.value
+            || String(pendingSnapshot.value.payload?.client_request_id ?? '').trim().toLowerCase() === reqUuid
+        )
+
+    inFlightRequestIds.add(reqUuid)
+    submitting.value = true
+    fieldErrors.value = {}
+    generalError.value = ''
+    crossTabNotice.value = ''
+
+    try {
+        const coord = await coordinateSupplierReturnReversalSubmit(ctx, {
+            payload: payloadToSend,
+            isRetry,
+            expectedConfirmedMarker: loadedConfirmedMarker.value,
+            onExecute: async (activeSnapshot) => {
+                if (isOriginContextActive()) {
+                    pendingSnapshot.value = activeSnapshot
+                    quarantinePhysicalConfirmed.value = true
+                }
+
+                try {
+                    const result = await reverseGoodsReceiptSupplierReturn(
+                        ctx.companyId,
+                        ctx.resourceId,
+                        activeSnapshot.payload
+                    )
+                    const isValidDoc =
+                        (result.status === 200 || result.status === 201)
+                        && isValidSupplierReturnReversalDocument(result.data, {
+                            companyId: ctx.companyId,
+                            supplierReturnId: ctx.resourceId,
+                            receiptId: props.receiptId || undefined,
+                            clientRequestId: reqUuid,
+                        })
+
+                    if (!isValidDoc) {
+                        broadcastCrossTabActionEvent(ctx, { type: 'uncertain', clientRequestId: reqUuid })
+                        if (!isOriginContextActive()) return
+                        uncertainOutcome.value = true
+                        generalError.value =
+                            'Respons server tidak memuat data pembalikan retur supplier yang valid sehingga hasil belum pasti. Gunakan "Coba Ulang Reversal" dengan UUID yang sama.'
+                        return
+                    }
+
+                    const finalized = await finalizeConfirmedSupplierReturnReversalSnapshot(ctx, {
+                        expectedClientRequestId: activeSnapshot.payload.client_request_id,
+                        receiptId: result.data.goods_receipt_id ?? props.receiptId ?? null,
+                        supplierReturnId: result.data.id,
+                        returnNumber: result.data.return_number ?? null,
+                    })
+
+                    if (!finalized.ok) {
+                        broadcastCrossTabActionEvent(ctx, { type: 'uncertain', clientRequestId: reqUuid })
+                        if (!isOriginContextActive()) return
+                        pendingSnapshot.value = activeSnapshot
+                        uncertainOutcome.value = true
+                        generalError.value = finalized.error
+                        return
+                    }
+
+                    broadcastCrossTabActionEvent(ctx, {
+                        type: 'confirmed',
+                        clientRequestId: reqUuid,
+                        supplierReturnId: result.data.id,
+                        returnNumber: result.data.return_number || null,
+                    })
+
+                    if (!isOriginContextActive()) return
+                    pendingSnapshot.value = null
+                    uncertainOutcome.value = false
+                    loadedConfirmedMarker.value = finalized.marker
+                    showToast.success('Reversal Retur Supplier Berhasil', result.message)
+                    emit('reversed', result.data)
+                    emit('update:open', false)
+                } catch (error) {
+                    const parsed = extractApiError(error, 'Gagal memproses pembalikan retur supplier.')
+                    if (isUncertainOutcome(parsed)) {
+                        broadcastCrossTabActionEvent(ctx, { type: 'uncertain', clientRequestId: reqUuid })
+                        if (!isOriginContextActive()) return
+                        uncertainOutcome.value = true
+                        generalError.value = isRetry
+                            ? `Percobaan ulang reversal masih belum mendapat kepastian (${parsed.message}). Ulangi lagi dengan UUID & alasan sama.`
+                            : `Hasil reversal belum pasti (${parsed.message}). Klik "Coba Ulang Reversal" untuk mengirim ulang dengan UUID & alasan identik.`
+                        return
+                    }
+
+                    if (wasUncertainBeforeAttempt || parsed.status === 409) {
+                        broadcastCrossTabActionEvent(ctx, { type: 'uncertain', clientRequestId: reqUuid })
+                        if (!isOriginContextActive()) return
+                        uncertainOutcome.value = true
+                        fieldErrors.value = parsed.status === 422 ? (parsed.errors || {}) : {}
+                        generalError.value = parsed.status === 409
+                            ? `${parsed.message || 'Konflik UUID/data reversal.'} (HTTP 409) — Snapshot tetap dikunci dengan UUID asli.`
+                            : `${parsed.message} Snapshot tetap dikunci agar tidak mengirim UUID reversal baru saat hasil awal belum pasti.`
+                        return
+                    }
+
+                    const cleared = await clearVerifiedCrossTabPendingActionSnapshot(ctx, {
+                        expectedClientRequestId: activeSnapshot.payload.client_request_id,
+                    })
+                    if (!cleared.ok) {
+                        if (!isOriginContextActive()) return
+                        pendingSnapshot.value = activeSnapshot
+                        uncertainOutcome.value = true
+                        generalError.value = `${parsed.message} Pembersihan snapshot gagal diverifikasi (${cleared.error}); form tetap dikunci.`
+                        return
+                    }
+                    broadcastCrossTabActionEvent(ctx, {
+                        type: 'cleared_first_attempt',
+                        clientRequestId: reqUuid,
+                    })
+                    if (!isOriginContextActive()) return
+                    pendingSnapshot.value = null
+                    uncertainOutcome.value = false
+
+                    if (parsed.status === 422) {
+                        fieldErrors.value = parsed.errors || {}
+                        generalError.value = parsed.message
+                    } else {
+                        generalError.value = parsed.message
+                    }
+                }
+            },
+        })
+
+        if (!coord.ok && isOriginContextActive()) {
+            if (coord.reason === 'adopted_existing' || coord.reason === 'in_flight_other_tab') {
+                if (coord.snapshot) {
+                    pendingSnapshot.value = coord.snapshot
+                    uncertainOutcome.value = true
+                    reason.value = coord.snapshot.payload.reason || ''
+                    quarantinePhysicalConfirmed.value = true
+                    generalError.value = coord.error
+                } else {
+                    crossTabNotice.value = coord.error
+                    emit('reload-detail')
+                }
+            } else if (coord.reason === 'stale_summary_confirmed_elsewhere' || coord.reason === 'already_resolved') {
+                pendingSnapshot.value = null
+                uncertainOutcome.value = false
+                crossTabNotice.value = coord.error
+                emit('reload-detail')
+                emit('update:open', false)
+            } else {
+                if (coord.reason === 'web_locks_unavailable') webLocksAvailable.value = false
+                if (['storage_read_failed', 'storage_corrupt', 'marker_read_failed', 'marker_corrupt'].includes(coord.reason)) {
+                    storageIntegrityError.value = coord.error
+                }
+                generalError.value = coord.error || 'Koordinasi penyimpanan antartab gagal sehingga reversal ditahan.'
+            }
+        }
+    } finally {
+        inFlightRequestIds.delete(reqUuid)
+        if (isOriginContextActive()) {
+            submitting.value = false
+        }
+    }
+}
+
 async function handleSubmit() {
+    if (isSupplierReturnMode.value && (!webLocksAvailable.value || Boolean(storageIntegrityError.value) || reconciling.value)) {
+        return
+    }
     if (pendingSnapshot.value?.payload) {
         await executeReverse(pendingSnapshot.value.payload, true)
         return
     }
 
+    const errors = {}
     const trimmed = reason.value.trim()
     if (!trimmed) {
-        fieldErrors.value = { reason: ['Alasan pembalikan wajib diisi.'] }
-        return
+        errors.reason = ['Alasan pembalikan wajib diisi.']
+    } else if (trimmed.length > 255) {
+        errors.reason = ['Alasan pembalikan maksimal 255 karakter.']
     }
-    if (trimmed.length > 255) {
-        fieldErrors.value = { reason: ['Alasan pembalikan maksimal 255 karakter.'] }
+
+    if (isSupplierReturnMode.value && !quarantinePhysicalConfirmed.value) {
+        errors.quarantine_confirmed = ['Konfirmasi kondisi fisik lokasi Karantina wajib dicentang sebelum membalikkan retur.']
+    }
+
+    if (Object.keys(errors).length > 0) {
+        fieldErrors.value = errors
         return
     }
 
@@ -275,6 +692,9 @@ async function handleSubmit() {
 }
 
 function handleReloadDetail() {
+    if (isSupplierReturnMode.value) {
+        reconcileSupplierReturnOnOpen()
+    }
     emit('reload-detail')
 }
 </script>
@@ -313,6 +733,35 @@ function handleReloadDetail() {
 
             <form class="space-y-4 p-6" @submit.prevent="handleSubmit">
                 <p class="text-xs leading-relaxed text-slate-600">{{ description }}</p>
+
+                <div
+                    v-if="isSupplierReturnMode"
+                    class="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs text-[#014BAA] flex items-start gap-2"
+                >
+                    <Info class="size-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                        Catatan Kepabeanan: Kebijakan BC pengembalian retur supplier masih menunggu keputusan tim Exim/Purchasing.
+                    </span>
+                </div>
+
+                <div
+                    v-if="crossTabNotice"
+                    role="status"
+                    class="rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-[#014BAA]"
+                >
+                    {{ crossTabNotice }}
+                </div>
+
+                <div
+                    v-if="isSupplierReturnMode && (!webLocksAvailable || storageIntegrityError)"
+                    role="alert"
+                    class="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900 flex items-start gap-2"
+                >
+                    <ShieldAlert class="size-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                        {{ storageIntegrityError || 'Browser tidak mendukung Web Locks/penyimpanan sehingga pembalikan ditahan (0 POST).' }}
+                    </span>
+                </div>
 
                 <div
                     v-if="pendingSnapshot"
@@ -388,13 +837,37 @@ function handleReloadDetail() {
                     </p>
                 </div>
 
+                <div v-if="isSupplierReturnMode" class="space-y-1.5">
+                    <label
+                        for="sr-reversal-quarantine-confirm"
+                        class="flex items-start gap-2.5 rounded-xl border p-3 text-xs cursor-pointer"
+                        :class="fieldErrors.quarantine_confirmed
+                            ? 'border-rose-300 bg-rose-50/50 text-rose-900'
+                            : 'border-slate-200 bg-slate-50 text-slate-800'"
+                    >
+                        <input
+                            id="sr-reversal-quarantine-confirm"
+                            v-model="quarantinePhysicalConfirmed"
+                            type="checkbox"
+                            :disabled="submitting || Boolean(pendingSnapshot)"
+                            class="mt-0.5 size-4 rounded border-slate-300 text-[#014BAA] focus:ring-[#014BAA]"
+                        />
+                        <span>
+                            Saya mengonfirmasi kondisi fisik barang dan lokasi Karantina tujuan sudah siap menerima pemulihan saldo dari retur supplier ini. <span class="text-rose-600">*</span>
+                        </span>
+                    </label>
+                    <p v-if="fieldErrors.quarantine_confirmed" role="alert" class="text-xs font-medium text-rose-600">
+                        {{ fieldErrors.quarantine_confirmed[0] }}
+                    </p>
+                </div>
+
                 <div v-if="!pendingSnapshot" class="flex justify-end gap-2.5 border-t border-slate-100 pt-4">
                     <BaseButton type="button" variant="secondary" size="sm" :disabled="submitting" @click="closeModal">
                         Batal
                     </BaseButton>
                     <button
                         type="submit"
-                        :disabled="submitting"
+                        :disabled="submitting || reconciling || (isSupplierReturnMode && (!webLocksAvailable || Boolean(storageIntegrityError)))"
                         class="inline-flex items-center gap-2 rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
                     >
                         <RotateCcw class="size-4" />

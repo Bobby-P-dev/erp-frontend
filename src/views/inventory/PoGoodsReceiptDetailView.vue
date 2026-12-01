@@ -26,6 +26,9 @@ import PoGoodsReceiptQcTransferPanel from '../../components/inventory/PoGoodsRec
 import PoGoodsReceiptQcInspectionPanel from '../../components/inventory/PoGoodsReceiptQcInspectionPanel.vue'
 import PoGoodsReceiptQcPutawayPanel from '../../components/inventory/PoGoodsReceiptQcPutawayPanel.vue'
 import PoGoodsReceiptStockReleasePanel from '../../components/inventory/PoGoodsReceiptStockReleasePanel.vue'
+import PoGoodsReceiptSupplierReturnPanel from '../../components/inventory/PoGoodsReceiptSupplierReturnPanel.vue'
+import PoGoodsReceiptSupplierReturnHistory from '../../components/inventory/PoGoodsReceiptSupplierReturnHistory.vue'
+import SupplierReturnPreviewModal from '../../components/inventory/SupplierReturnPreviewModal.vue'
 import PoGoodsReceiptQcHistorySection from '../../components/inventory/PoGoodsReceiptQcHistorySection.vue'
 import PoGoodsReceiptReversalModal from '../../components/inventory/PoGoodsReceiptReversalModal.vue'
 import { useAuthStore } from '../../stores/auth.js'
@@ -41,6 +44,9 @@ import {
     canVerifyQcRequirement,
     canReverseQcTransfer,
     canReverseQcResult,
+    canReverseSupplierReturn,
+    getGoodsReceiptSupplierReturn,
+    listGoodsReceiptSupplierReturns,
     getPoGoodsReceiptDetail,
 } from '../../services/poGoodsReceiptServices.js'
 import { extractApiError } from '../../services/stockInventoryServices.js'
@@ -54,11 +60,18 @@ import {
     getDetailStageAllocationQuantity,
     summarizePoGoodsReceipt,
     summarizePoGoodsReceiptQc,
+    summarizeSupplierReturnsByQcResult,
+    fetchCompleteSupplierReturnHistory,
     extractCustomsModalDetailFromReceipt,
     extractDetailFromReceipt,
     hasPositiveScaled,
     formatDetailQuantity,
     reconcileReceiptPendingReversals,
+    inspectCrossTabPendingActionSnapshot,
+    migrateLegacyCrossTabSnapshot,
+    finalizeConfirmedSupplierReturnReversalSnapshot,
+    isValidSupplierReturnReversalDocument,
+    broadcastCrossTabActionEvent,
 } from '../../utils/poGoodsReceipt.js'
 import {
     canReadPurchaseOrderDetail,
@@ -95,6 +108,7 @@ const canInspect = computed(() => canInspectQc(authStore))
 const canVerifyQc = computed(() => canVerifyQcRequirement(authStore))
 const canRevQcTransfer = computed(() => canReverseQcTransfer(authStore))
 const canRevQcResult = computed(() => canReverseQcResult(authStore))
+const canRevSupplierReturn = computed(() => canReverseSupplierReturn(authStore))
 
 const loading = ref(false)
 const loadError = ref('')
@@ -107,8 +121,12 @@ const bcTargetDetail = ref(null)
 const qcReqModalOpen = ref(false)
 const qcReqTargetDetail = ref(null)
 
+const previewReturnOpen = ref(false)
+const previewReturnId = ref(null)
+const previewReturnTriggerEl = ref(null)
+
 const reversalModalOpen = ref(false)
-const reversalMode = ref('release') // 'putaway' | 'release' | 'qc_result' | 'qc_transfer' | 'receipt'
+const reversalMode = ref('release') // 'putaway' | 'release' | 'qc_result' | 'qc_transfer' | 'receipt' | 'supplier_return'
 const reversalTargetId = ref(null)
 const reversalTargetLabel = ref('')
 
@@ -116,8 +134,15 @@ const receiptRecovery = ref(null)
 const releaseRecoveries = ref({})
 const qcResultRecoveries = ref({})
 const qcTransferRecoveries = ref({})
+const supplierReturnReversalRecoveries = ref({})
+const allSupplierReturns = ref([])
+const supplierReturnsGuardStatus = ref('idle') // 'idle' | 'loading' | 'ready' | 'error'
+const supplierReturnsGuardError = ref('')
+const supplierReturnRefreshTrigger = ref(0)
 
 let detailRequestToken = 0
+let srGuardRequestToken = 0
+let srReconcileToken = 0
 
 const activeReversalRecovery = computed(() => {
     const id = Number(reversalTargetId.value || 0)
@@ -125,6 +150,7 @@ const activeReversalRecovery = computed(() => {
     if (reversalMode.value === 'receipt') return receiptRecovery.value
     if (reversalMode.value === 'qc_result') return qcResultRecoveries.value[id] || null
     if (reversalMode.value === 'qc_transfer') return qcTransferRecoveries.value[id] || null
+    if (reversalMode.value === 'supplier_return') return supplierReturnReversalRecoveries.value[id] || null
     return releaseRecoveries.value[id] || null
 })
 
@@ -133,13 +159,204 @@ function resetReversalRecoveries() {
     releaseRecoveries.value = {}
     qcResultRecoveries.value = {}
     qcTransferRecoveries.value = {}
+    supplierReturnReversalRecoveries.value = {}
 }
 
 function getReversalKindForMode(mode) {
     if (mode === 'receipt') return 'reverse_gr'
     if (mode === 'qc_result') return 'reverse_qc_result'
     if (mode === 'qc_transfer') return 'reverse_qc_transfer'
+    if (mode === 'supplier_return') return 'reverse_supplier_return'
     return 'reverse_release'
+}
+
+const supplierReturnsSummary = computed(() => summarizeSupplierReturnsByQcResult(allSupplierReturns.value))
+const hasActiveSupplierReturns = computed(
+    () => supplierReturnsSummary.value.activeCount > 0 || receiptStats.value.supplierReturnedDetailsCount > 0
+)
+
+async function fetchSupplierReturnsGuard() {
+    const token = ++srGuardRequestToken
+    const reqCompanyId = companyId.value
+    const reqReceiptId = receiptId.value
+    const reqUserId = authStore.user?.id
+
+    const isCurrent = () =>
+        token === srGuardRequestToken
+        && reqCompanyId === companyId.value
+        && reqReceiptId === receiptId.value
+        && reqUserId === authStore.user?.id
+
+    if (!canRead.value || !reqCompanyId || !reqReceiptId) {
+        allSupplierReturns.value = []
+        supplierReturnsGuardStatus.value = 'idle'
+        supplierReturnsGuardError.value = ''
+        return
+    }
+
+    if (receipt.value?.posting_status === 'unposted_legacy') {
+        allSupplierReturns.value = []
+        supplierReturnsGuardStatus.value = 'ready'
+        supplierReturnsGuardError.value = ''
+        return
+    }
+
+    supplierReturnsGuardStatus.value = 'loading'
+    supplierReturnsGuardError.value = ''
+
+    const result = await fetchCompleteSupplierReturnHistory({
+        companyId: reqCompanyId,
+        receiptId: reqReceiptId,
+        listFn: listGoodsReceiptSupplierReturns,
+        isCurrent,
+        perPage: 100,
+    })
+
+    if (!isCurrent() || result.status === 'stale') return
+
+    if (result.status !== 'ready') {
+        supplierReturnsGuardStatus.value = 'error'
+        supplierReturnsGuardError.value = result.errorObj
+            ? extractApiError(result.errorObj, 'Gagal memuat daftar retur supplier aktif pada GR ini.').message
+            : (result.error || 'Gagal memuat daftar retur supplier aktif pada GR ini.')
+        return
+    }
+
+    allSupplierReturns.value = result.rows
+    supplierReturnsGuardStatus.value = 'ready'
+    supplierReturnsGuardError.value = ''
+    syncSupplierReturnReversalRecoveries(allSupplierReturns.value)
+}
+
+async function syncSupplierReturnReversalRecoveries(rows = allSupplierReturns.value) {
+    const token = ++srReconcileToken
+    if (!canRevSupplierReturn.value || !companyId.value || !Array.isArray(rows) || rows.length === 0) {
+        supplierReturnReversalRecoveries.value = {}
+        return
+    }
+
+    const nextMap = {}
+    let confirmedAny = false
+
+    for (const row of rows) {
+        const retId = Number(row?.id || 0)
+        if (!retId) continue
+        const ctx = {
+            kind: 'reverse_supplier_return',
+            userId: authStore.user?.id,
+            companyId: companyId.value,
+            resourceId: retId,
+        }
+        await migrateLegacyCrossTabSnapshot(ctx)
+        if (token !== srReconcileToken) return
+
+        const inspected = inspectCrossTabPendingActionSnapshot(ctx, { migrateLegacy: false })
+        if (inspected.status !== 'valid' || !inspected.snapshot?.payload?.client_request_id) continue
+
+        const snap = inspected.snapshot
+        const snapUuid = String(snap.payload.client_request_id).trim().toLowerCase()
+
+        try {
+            const freshDoc = await getGoodsReceiptSupplierReturn(companyId.value, retId)
+            if (token !== srReconcileToken) return
+
+            if (isValidSupplierReturnReversalDocument(freshDoc, {
+                companyId: companyId.value,
+                supplierReturnId: retId,
+                receiptId: receiptId.value,
+                clientRequestId: snapUuid,
+            })) {
+                const finalized = await finalizeConfirmedSupplierReturnReversalSnapshot(ctx, {
+                    expectedClientRequestId: snapUuid,
+                    receiptId: freshDoc.goods_receipt_id ?? receiptId.value,
+                    supplierReturnId: freshDoc.id,
+                    returnNumber: freshDoc.return_number ?? null,
+                })
+                if (finalized.ok) {
+                    broadcastCrossTabActionEvent(ctx, {
+                        type: 'confirmed',
+                        clientRequestId: snapUuid,
+                        supplierReturnId: freshDoc.id,
+                        returnNumber: freshDoc.return_number || null,
+                    })
+                    confirmedAny = true
+                    if (reversalModalOpen.value && reversalMode.value === 'supplier_return' && Number(reversalTargetId.value) === retId) {
+                        reversalModalOpen.value = false
+                        showToast.success('Reversal Terkonfirmasi', `Pembalikan ${freshDoc.return_number} sudah tercatat dengan UUID yang sama.`)
+                    }
+                    continue
+                }
+            }
+
+            const serverRevUuid = typeof freshDoc?.reversal_client_request_id === 'string'
+                ? freshDoc.reversal_client_request_id.trim()
+                : ''
+            if (freshDoc?.status === 'reversed') {
+                nextMap[retId] = {
+                    state: serverRevUuid && serverRevUuid.toLowerCase() !== snapUuid ? 'uuid_mismatch' : 'unconfirmed_terminal',
+                    snapshot: snap,
+                    serverUuid: serverRevUuid || null,
+                    message: serverRevUuid && serverRevUuid.toLowerCase() !== snapUuid
+                        ? 'Status retur sudah dibalikkan, namun UUID reversal server berbeda. Snapshot UUID asli tetap disimpan.'
+                        : 'Status retur sudah dibalikkan, namun UUID reversal server belum terkonfirmasi. Gunakan "Coba Ulang Reversal".',
+                }
+            } else {
+                nextMap[retId] = {
+                    state: 'pending',
+                    snapshot: snap,
+                    serverUuid: null,
+                    message: 'Hasil pembalikan retur sebelumnya belum pasti. Klik "Coba Ulang Reversal" dengan UUID & alasan yang sama.',
+                }
+            }
+        } catch {
+            nextMap[retId] = {
+                state: 'pending',
+                snapshot: snap,
+                serverUuid: null,
+                message: 'Hasil pembalikan retur belum dapat diverifikasi dari server. Klik "Coba Ulang Reversal" dengan UUID & alasan yang sama.',
+            }
+        }
+    }
+
+    if (token !== srReconcileToken) return
+    supplierReturnReversalRecoveries.value = nextMap
+    if (confirmedAny) {
+        supplierReturnRefreshTrigger.value++
+        fetchDetail()
+    }
+}
+
+function handleSupplierReturnsLoaded() {
+    // Paginated table display is decoupled from allSupplierReturns guard summary.
+    if (supplierReturnsGuardStatus.value === 'ready') {
+        syncSupplierReturnReversalRecoveries(allSupplierReturns.value)
+    }
+}
+
+function handleSupplierReturnSubmitted() {
+    supplierReturnRefreshTrigger.value++
+    fetchDetail()
+    fetchSupplierReturnsGuard()
+}
+
+function handleReversalCompleted() {
+    supplierReturnRefreshTrigger.value++
+    fetchDetail()
+    fetchSupplierReturnsGuard()
+}
+
+function openSupplierReturnPreview(supplierReturnId, event = null) {
+    previewReturnTriggerEl.value = event?.currentTarget || null
+    previewReturnId.value = Number(supplierReturnId)
+    previewReturnOpen.value = true
+}
+
+function openSupplierReturnReversal(retDoc) {
+    previewReturnOpen.value = false
+    reversalMode.value = 'supplier_return'
+    reversalTargetId.value = Number(retDoc.id)
+    reversalTargetLabel.value = retDoc.return_number || `Retur #${retDoc.id}`
+    reversalModalOpen.value = true
 }
 
 function syncReversalRecoveries() {
@@ -205,6 +422,12 @@ async function fetchDetail() {
             return
         }
         receipt.value = data
+        if (data?.posting_status === 'unposted_legacy') {
+            srGuardRequestToken++
+            allSupplierReturns.value = []
+            supplierReturnsGuardStatus.value = 'ready'
+            supplierReturnsGuardError.value = ''
+        }
         syncReversalRecoveries()
         if (bcModalOpen.value && bcTargetDetail.value) {
             refreshBcModalTargetFromReceipt()
@@ -310,6 +533,11 @@ watch(
     () => [companyId.value, receiptId.value, authStore.user?.id],
     () => {
         receipt.value = null
+        allSupplierReturns.value = []
+        supplierReturnsGuardStatus.value = 'idle'
+        supplierReturnsGuardError.value = ''
+        previewReturnOpen.value = false
+        previewReturnId.value = null
         resetReversalRecoveries()
         bcModalOpen.value = false
         bcTargetDetail.value = null
@@ -317,6 +545,7 @@ watch(
         qcReqTargetDetail.value = null
         reversalModalOpen.value = false
         fetchDetail()
+        fetchSupplierReturnsGuard()
     },
     { immediate: true }
 )
@@ -326,15 +555,17 @@ watch(
     (isOpen) => {
         if (!isOpen && receipt.value) {
             syncReversalRecoveries()
+            syncSupplierReturnReversalRecoveries()
         }
     }
 )
 
 watch(
-    () => [canReverse.value, canRevQcResult.value, canRevQcTransfer.value],
+    () => [canReverse.value, canRevQcResult.value, canRevQcTransfer.value, canRevSupplierReturn.value],
     () => {
         if (receipt.value) {
             syncReversalRecoveries()
+            syncSupplierReturnReversalRecoveries()
         }
     }
 )
@@ -379,7 +610,7 @@ watch(
                     </RouterLink>
                 </div>
 
-                <BaseButton variant="secondary" size="sm" :disabled="loading" @click="fetchDetail">
+                <BaseButton variant="secondary" size="sm" :disabled="loading" @click="fetchDetail(); fetchSupplierReturnsGuard()">
                     <RefreshCw class="size-4" :class="{ 'animate-spin': loading }" />
                     <span>Muat Ulang</span>
                 </BaseButton>
@@ -453,11 +684,22 @@ watch(
                             <button
                                 v-else-if="canReverse && receipt.status === 'completed'"
                                 type="button"
-                                class="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 cursor-pointer"
+                                :disabled="hasActiveSupplierReturns || (receipt.posting_status !== 'unposted_legacy' && supplierReturnsGuardStatus !== 'ready')"
+                                class="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                                 @click="openReceiptReversal"
                             >
                                 <RotateCcw class="size-4" />
-                                <span>Balikkan GR PO</span>
+                                <span>
+                                    {{
+                                        hasActiveSupplierReturns
+                                            ? 'GR Ditahan (Retur Aktif)'
+                                            : (receipt.posting_status !== 'unposted_legacy' && supplierReturnsGuardStatus === 'error')
+                                                ? 'GR Ditahan (Guard Retur Gagal)'
+                                                : (receipt.posting_status !== 'unposted_legacy' && supplierReturnsGuardStatus !== 'ready')
+                                                    ? 'Memeriksa Retur Aktif…'
+                                                    : 'Balikkan GR PO'
+                                    }}
+                                </span>
                             </button>
                         </div>
                     </div>
@@ -532,10 +774,10 @@ watch(
 
                     <!-- Active children warning for GR reversal -->
                     <div
-                        v-if="canReverse && receipt.status === 'completed' && (receiptStats.hasActiveRelease || receiptStats.hasActiveQcDocuments)"
+                        v-if="canReverse && receipt.status === 'completed' && (receiptStats.hasActiveRelease || receiptStats.hasActiveQcDocuments || hasActiveSupplierReturns)"
                         class="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-900"
                     >
-                        GR ini memiliki dokumen turunan aktif (putaway/pelepasan atau pengajuan/hasil QC). Balikkan berurutan dari hilir (Putaway → Hasil QC → Pengajuan QC) terlebih dahulu sebelum membalikkan GR PO.
+                        GR ini memiliki dokumen turunan aktif (putaway/pelepasan, pengajuan/hasil QC, atau retur supplier). Balikkan berurutan dari hilir (Putaway &amp; Retur Supplier → Hasil QC → Pengajuan QC → GR PO) terlebih dahulu sebelum membalikkan GR PO.
                     </div>
                 </section>
 
@@ -590,8 +832,8 @@ watch(
                                         <span class="font-mono text-[11px] text-slate-400">v{{ detail.version || 1 }}</span>
                                     </div>
 
-                                    <!-- 5-Stage Quantity Breakdown -->
-                                    <dl class="grid grid-cols-2 gap-x-4 gap-y-2 rounded-xl border border-slate-100 bg-slate-50/70 p-3 text-xs sm:grid-cols-5">
+                                    <!-- 6-Stage Quantity Breakdown -->
+                                    <dl class="grid grid-cols-2 gap-x-4 gap-y-2 rounded-xl border border-slate-100 bg-slate-50/70 p-3 text-xs sm:grid-cols-6">
                                         <div>
                                             <dt class="text-slate-500">Penerimaan</dt>
                                             <dd class="mt-0.5 font-bold text-slate-900 tabular-nums">
@@ -620,6 +862,12 @@ watch(
                                             <dt class="text-emerald-700">Sudah Dilepas</dt>
                                             <dd class="mt-0.5 font-bold text-emerald-700 tabular-nums">
                                                 {{ formatDetailQuantity(detail.quantity_released, item.unit?.code, item.unit?.name) }}
+                                            </dd>
+                                        </div>
+                                        <div>
+                                            <dt class="text-rose-800">Retur Supplier</dt>
+                                            <dd class="mt-0.5 font-bold text-rose-800 tabular-nums">
+                                                {{ formatDetailQuantity(detail.quantity_supplier_returned ?? detail.qc_stage_summary?.supplier_returned ?? '0', item.unit?.code, item.unit?.name) }}
                                             </dd>
                                         </div>
                                     </dl>
@@ -716,6 +964,30 @@ watch(
                     @reload-detail="fetchDetail"
                 />
 
+                <!-- Sprint 6 Supplier Return Candidates & Posting Panel -->
+                <PoGoodsReceiptSupplierReturnPanel
+                    v-if="receipt.posting_status !== 'unposted_legacy'"
+                    :company-id="companyId"
+                    :receipt-id="receiptId"
+                    :receipt="receipt"
+                    :refresh-trigger="supplierReturnRefreshTrigger"
+                    @submitted="handleSupplierReturnSubmitted"
+                    @reconciled="handleSupplierReturnSubmitted"
+                />
+
+                <!-- Sprint 6 Supplier Return History -->
+                <PoGoodsReceiptSupplierReturnHistory
+                    v-if="receipt.posting_status !== 'unposted_legacy'"
+                    :company-id="companyId"
+                    :receipt-id="receiptId"
+                    :receipt="receipt"
+                    :reversal-recoveries="supplierReturnReversalRecoveries"
+                    :refresh-trigger="supplierReturnRefreshTrigger"
+                    @history-loaded="handleSupplierReturnsLoaded"
+                    @preview="openSupplierReturnPreview"
+                    @reverse="openSupplierReturnReversal"
+                />
+
                 <!-- Unified History & Reversal Order Section -->
                 <PoGoodsReceiptQcHistorySection
                     :receipt="receipt"
@@ -725,11 +997,25 @@ watch(
                     :release-recoveries="releaseRecoveries"
                     :qc-result-recoveries="qcResultRecoveries"
                     :qc-transfer-recoveries="qcTransferRecoveries"
+                    :supplier-returns-summary="supplierReturnsSummary"
+                    :supplier-returns-guard-status="supplierReturnsGuardStatus"
+                    :supplier-returns-guard-error="supplierReturnsGuardError"
                     @reverse-release="openReleaseReversal"
                     @reverse-qc-result="openQcResultReversal"
                     @reverse-qc-transfer="openQcTransferReversal"
+                    @retry-supplier-returns-guard="fetchSupplierReturnsGuard"
                 />
             </template>
+
+            <SupplierReturnPreviewModal
+                :open="previewReturnOpen"
+                :company-id="companyId"
+                :supplier-return-id="previewReturnId"
+                :reversal-recovery="previewReturnId ? supplierReturnReversalRecoveries[previewReturnId] : null"
+                :return-focus-to="previewReturnTriggerEl"
+                @close="previewReturnOpen = false"
+                @reverse="openSupplierReturnReversal"
+            />
 
             <AssignCustomsDocumentModal
                 v-model:open="bcModalOpen"
@@ -752,10 +1038,11 @@ watch(
                 :mode="reversalMode"
                 :company-id="companyId"
                 :target-id="reversalTargetId"
+                :receipt-id="receiptId"
                 :target-label="reversalTargetLabel"
                 :recovery-info="activeReversalRecovery"
-                @reversed="fetchDetail"
-                @reload-detail="fetchDetail"
+                @reversed="handleReversalCompleted"
+                @reload-detail="handleReversalCompleted"
             />
         </template>
     </div>

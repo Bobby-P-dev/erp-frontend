@@ -36,6 +36,7 @@ export const QC_STAGE_META = {
     qc_passed: { label: 'Lulus QC (Menunggu Putaway)', shortLabel: 'Lulus QC', tone: 'blue' },
     quarantine_held: { label: 'Karantina (Gagal QC)', shortLabel: 'Karantina', tone: 'rose' },
     released: { label: 'Sudah Dilepas ke Bahan Baku', shortLabel: 'Dilepas', tone: 'emerald' },
+    supplier_returned: { label: 'Dikembalikan ke Supplier', shortLabel: 'Retur Supplier', tone: 'rose' },
 }
 
 export function getPostingStatusMeta(postingStatus) {
@@ -870,6 +871,14 @@ export function summarizePoGoodsReceiptQc(receipt) {
         })
     })
 
+    let supplierReturnedDetailsCount = 0
+    items.forEach((item) => {
+        ;(item.details || []).forEach((detail) => {
+            const returnedQty = detail.quantity_supplier_returned ?? detail.qc_stage_summary?.supplier_returned
+            if (hasPositiveScaled(returnedQty)) supplierReturnedDetailsCount += 1
+        })
+    })
+
     const activeReleases = (Array.isArray(receipt?.stock_releases) ? receipt.stock_releases : [])
         .filter((rel) => rel.status === 'posted')
     const activePutaways = activeReleases.filter((rel) => rel.release_type === 'qc_putaway' || rel.is_qc_putaway)
@@ -887,6 +896,7 @@ export function summarizePoGoodsReceiptQc(receipt) {
         qcPendingDetailsCount,
         qcPassedDetailsCount,
         quarantineDetailsCount,
+        supplierReturnedDetailsCount,
         activeQcTransferCount: activeQcTransfers.length,
         activeQcResultCount: activeQcResults.length,
         hasActiveQcDocuments: activeQcTransfers.length > 0 || activeQcResults.length > 0,
@@ -912,6 +922,7 @@ export function summarizePurchaseOrderQcFromReceiptSummaries(receiptSummaries) {
                 qcPassed: 0n,
                 receivingHeld: 0n,
                 released: 0n,
+                supplierReturned: 0n,
                 hasQcActivity: false,
             })
         }
@@ -938,13 +949,15 @@ export function summarizePurchaseOrderQcFromReceiptSummaries(receiptSummaries) {
                     const qcPass = parseScaledQuantity(getDetailStageAllocationQuantity(detail, 'qc_passed')) ?? 0n
                     const qrtHeld = parseScaledQuantity(getDetailStageAllocationQuantity(detail, 'quarantine_held')) ?? 0n
                     const rel = parseScaledQuantity(detail.quantity_released) ?? 0n
+                    const ret = parseScaledQuantity(detail.quantity_supplier_returned ?? detail.qc_stage_summary?.supplier_returned) ?? 0n
 
                     bucket.receivingHeld += recHeld
                     bucket.qcPending += qcPend
                     bucket.qcPassed += qcPass
                     bucket.quarantineHeld += qrtHeld
                     bucket.released += rel
-                    if (detail.qc_required === true || qcPend > 0n || qcPass > 0n || qrtHeld > 0n) {
+                    bucket.supplierReturned += ret
+                    if (detail.qc_required === true || qcPend > 0n || qcPass > 0n || qrtHeld > 0n || ret > 0n) {
                         bucket.hasQcActivity = true
                     }
                 }
@@ -976,6 +989,7 @@ export function summarizePurchaseOrderQcFromReceiptSummaries(receiptSummaries) {
             qc_passed_quantity: scaledToCanonicalString(b.qcPassed),
             receiving_held_quantity: scaledToCanonicalString(b.receivingHeld),
             released_quantity: scaledToCanonicalString(b.released),
+            supplier_returned_quantity: scaledToCanonicalString(b.supplierReturned),
             has_qc_activity: b.hasQcActivity,
         })
     }
@@ -1124,6 +1138,261 @@ export function isValidPoGoodsReceiptDocument(
     }
     if (!Array.isArray(doc.items) || doc.items.length === 0) return false
     return true
+}
+
+/**
+ * Validates supplier return input lines (single Quarantine location, scale-4 fraction rules,
+ * per-line `quantity_returnable`, and combined `quarantine_allocation_key` limit `quantity_quarantine_held`)
+ * and builds the canonical API payload for POST .../supplier-returns.
+ */
+export function validateAndBuildSupplierReturnPayload({
+    reason,
+    dispatchReference = '',
+    followUpNote = '',
+    rows = [],
+    clientRequestId,
+}) {
+    const errors = {}
+    const trimmedReason = String(reason ?? '').trim()
+    if (!trimmedReason) {
+        errors.reason = 'Alasan retur ke supplier wajib diisi.'
+    } else if (trimmedReason.length > 255) {
+        errors.reason = 'Alasan retur maksimal 255 karakter.'
+    }
+
+    const trimmedDispatchRef = String(dispatchReference ?? '').trim()
+    if (trimmedDispatchRef.length > 255) {
+        errors.dispatch_reference = 'Referensi pengiriman balik maksimal 255 karakter.'
+    }
+
+    const trimmedFollowUp = String(followUpNote ?? '').trim()
+    if (trimmedFollowUp.length > 2000) {
+        errors.follow_up_note = 'Catatan tindak lanjut maksimal 2000 karakter.'
+    }
+
+    const lines = []
+    const seenLineIds = new Set()
+    const distinctLocationIds = new Set()
+    const allocationGroups = new Map()
+    const parsedEntries = []
+
+    ;(Array.isArray(rows) ? rows : []).forEach((row, idx) => {
+        const rawQty = String(row?.quantity ?? '').trim()
+        if (!rawQty) return
+
+        const lineId = parsePositiveSafeId(row?.goods_receipt_qc_result_line_id ?? row?.id)
+        if (lineId === null) {
+            errors[`lines.${idx}.goods_receipt_qc_result_line_id`] = 'ID baris hasil QC tidak valid.'
+            return
+        }
+        if (seenLineIds.has(lineId)) {
+            errors[`lines.${lineId}.goods_receipt_qc_result_line_id`] = 'Baris hasil QC tidak boleh duplikat dalam satu retur.'
+            errors[`lines.${idx}.goods_receipt_qc_result_line_id`] = 'Baris hasil QC tidak boleh duplikat dalam satu retur.'
+            return
+        }
+        seenLineIds.add(lineId)
+
+        const allowsFraction = row?.allows_fraction !== false
+        const parsed = parseNonNegativeDecimalInput(rawQty, { allowsFraction })
+        if (!parsed.valid) {
+            errors[`lines.${lineId}.quantity`] = parsed.error
+            errors[`lines.${idx}.quantity`] = parsed.error
+            return
+        }
+        if (parsed.scaled <= 0n) {
+            const msg = 'Kuantitas retur harus lebih besar dari nol.'
+            errors[`lines.${lineId}.quantity`] = msg
+            errors[`lines.${idx}.quantity`] = msg
+            return
+        }
+
+        const locId = parsePositiveSafeId(row?.quarantine_location_id)
+        if (locId === null) {
+            const msg = 'Lokasi Karantina pada baris kandidat tidak valid.'
+            errors[`lines.${lineId}.quantity`] = msg
+            errors[`lines.${idx}.quantity`] = msg
+            return
+        }
+        distinctLocationIds.add(locId)
+
+        const unitLabel = row?.unit_code || row?.unit_name || ''
+        const returnableScaled = parseScaledQuantity(row?.quantity_returnable) ?? 0n
+        if (parsed.scaled > returnableScaled) {
+            const msg =
+                `Kuantitas retur (${formatScaledQuantity(parsed.scaled, unitLabel)}) melebihi sisa dapat diretur (${formatScaledQuantity(returnableScaled, unitLabel)}).`
+            errors[`lines.${lineId}.quantity`] = msg
+            errors[`lines.${idx}.quantity`] = msg
+            return
+        }
+
+        const allocKey = String(
+            row?.quarantine_allocation_key
+                || `${Number(row?.goods_receipt_item_detail_id || 0)}:${locId}`
+        )
+        const heldScaled = parseScaledQuantity(row?.quantity_quarantine_held) ?? 0n
+        if (!allocationGroups.has(allocKey)) {
+            allocationGroups.set(allocKey, {
+                totalScaled: 0n,
+                heldScaled,
+                unitLabel,
+                entries: [],
+            })
+        }
+        const group = allocationGroups.get(allocKey)
+        group.totalScaled += parsed.scaled
+        group.entries.push({ lineId, idx })
+
+        parsedEntries.push({
+            goods_receipt_qc_result_line_id: lineId,
+            quantity: parsed.canonical,
+            scaled: parsed.scaled,
+            quarantine_location_id: locId,
+        })
+    })
+
+    if (distinctLocationIds.size > 1) {
+        errors.quarantine_location_id = 'Satu dokumen retur supplier hanya boleh mencakup satu lokasi Karantina.'
+        errors.lines = 'Semua baris dalam satu dokumen retur harus berasal dari lokasi Karantina yang sama.'
+    }
+
+    for (const [allocKey, group] of allocationGroups.entries()) {
+        if (group.totalScaled > group.heldScaled) {
+            const msg =
+                `Total retur gabungan pada alokasi Karantina ${allocKey} (${formatScaledQuantity(group.totalScaled, group.unitLabel)}) melebihi saldo Karantina tersedia (${formatScaledQuantity(group.heldScaled, group.unitLabel)}).`
+            errors[`allocation.${allocKey}`] = msg
+            for (const entry of group.entries) {
+                if (!errors[`lines.${entry.lineId}.quantity`]) {
+                    errors[`lines.${entry.lineId}.quantity`] = msg
+                    errors[`lines.${entry.idx}.quantity`] = msg
+                }
+            }
+        }
+    }
+
+    if (parsedEntries.length === 0 && Object.keys(errors).length === 0) {
+        errors.lines = 'Masukkan kuantitas retur minimal pada satu baris gagal QC di Karantina.'
+    }
+
+    for (const entry of parsedEntries) {
+        lines.push({
+            goods_receipt_qc_result_line_id: entry.goods_receipt_qc_result_line_id,
+            quantity: entry.quantity,
+        })
+    }
+
+    const totalScaled = parsedEntries.reduce((acc, item) => acc + item.scaled, 0n)
+    const normalizedUuid = String(clientRequestId ?? '').trim().toLowerCase()
+    const payload = {
+        client_request_id: normalizedUuid,
+        reason: trimmedReason,
+        ...(trimmedDispatchRef ? { dispatch_reference: trimmedDispatchRef } : {}),
+        ...(trimmedFollowUp ? { follow_up_note: trimmedFollowUp } : {}),
+        lines,
+    }
+
+    return {
+        valid: Object.keys(errors).length === 0,
+        errors,
+        payload,
+        totalQuantity: scaledToCanonicalString(totalScaled),
+        quarantineLocationId: distinctLocationIds.size === 1 ? Array.from(distinctLocationIds)[0] : null,
+    }
+}
+
+export function isValidSupplierReturnDocument(
+    doc,
+    { companyId, receiptId, clientRequestId, expectedStatuses = ['posted', 'reversed'] } = {}
+) {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false
+    if (parsePositiveSafeId(doc.id) === null) return false
+    if (companyId != null) {
+        const expectedCompanyId = parsePositiveSafeId(companyId)
+        const actualCompanyId = parsePositiveSafeId(doc.company_id)
+        if (expectedCompanyId === null || actualCompanyId !== expectedCompanyId) return false
+    }
+    if (receiptId != null) {
+        const expectedReceiptId = parsePositiveSafeId(receiptId)
+        const actualReceiptId = parsePositiveSafeId(doc.goods_receipt_id)
+        if (expectedReceiptId === null || actualReceiptId !== expectedReceiptId) return false
+    }
+    if (Array.isArray(expectedStatuses) && expectedStatuses.length > 0 && !expectedStatuses.includes(doc.status)) {
+        return false
+    }
+    if (clientRequestId) {
+        const docUuid = typeof doc.client_request_id === 'string'
+            ? doc.client_request_id.trim().toLowerCase()
+            : ''
+        if (!docUuid || docUuid !== String(clientRequestId).trim().toLowerCase()) return false
+    }
+    if (!Array.isArray(doc.lines) || doc.lines.length === 0) return false
+    return true
+}
+
+export function isValidSupplierReturnReversalDocument(
+    doc,
+    { companyId, supplierReturnId, receiptId, clientRequestId } = {}
+) {
+    if (!isValidReversalDocument(doc, {
+        companyId,
+        resourceId: supplierReturnId,
+        clientRequestId,
+        expectedStatuses: ['reversed'],
+    })) {
+        return false
+    }
+    if (receiptId != null) {
+        const expectedReceiptId = parsePositiveSafeId(receiptId)
+        const actualReceiptId = parsePositiveSafeId(doc.goods_receipt_id)
+        if (expectedReceiptId === null || actualReceiptId !== expectedReceiptId) return false
+    }
+    return true
+}
+
+export function summarizeSupplierReturnsByQcResult(supplierReturns = []) {
+    const byQcResultId = new Map()
+    const activeReturns = []
+
+    for (const ret of Array.isArray(supplierReturns) ? supplierReturns : []) {
+        if (!ret || ret.status !== 'posted') continue
+        activeReturns.push(ret)
+
+        const seenResultIds = new Set()
+        for (const line of ret.lines || []) {
+            const resId = parsePositiveSafeId(line?.goods_receipt_qc_result_id)
+            if (resId === null) continue
+            if (!byQcResultId.has(resId)) {
+                byQcResultId.set(resId, {
+                    activeReturns: [],
+                    activeReturnNumbers: [],
+                    totalReturned: 0n,
+                })
+            }
+            const bucket = byQcResultId.get(resId)
+            bucket.totalReturned += parseScaledQuantity(line?.quantity) ?? 0n
+            if (!seenResultIds.has(resId)) {
+                seenResultIds.add(resId)
+                bucket.activeReturns.push(ret)
+                if (ret.return_number) bucket.activeReturnNumbers.push(ret.return_number)
+            }
+        }
+    }
+
+    const mapped = {}
+    for (const [resId, bucket] of byQcResultId.entries()) {
+        mapped[resId] = {
+            activeCount: bucket.activeReturns.length,
+            activeReturns: bucket.activeReturns,
+            activeReturnNumbers: bucket.activeReturnNumbers,
+            totalReturnedQuantity: scaledToCanonicalString(bucket.totalReturned),
+        }
+    }
+
+    return {
+        byQcResultId: mapped,
+        activeCount: activeReturns.length,
+        activeReturns,
+        activeReturnNumbers: activeReturns.map((r) => r.return_number).filter(Boolean),
+    }
 }
 
 /**
@@ -1395,7 +1664,7 @@ export function reconcileReceiptPendingReversals(
 }
 
 export const PO_GR_CROSS_TAB_CHANNEL = 'inventory.poGrAction.crosstab.v1'
-const PO_GR_CONFIRMED_MARKER_PREFIX = 'inventory.poGrAction.confirmed.v1'
+export const PO_GR_CONFIRMED_MARKER_PREFIX = 'inventory.poGrAction.confirmed.v1'
 const PO_GR_LOCK_PREFIX = 'inventory.poGrAction.lock'
 
 export function getPendingActionStorageKey({ kind, userId, companyId, resourceId }) {
@@ -1640,11 +1909,32 @@ export function inspectPendingActionSnapshot(context, storage) {
                 error: 'Payload snapshot hasil QC tidak valid.',
             }
         }
+    } else if (kind === 'supplier_return') {
+        if (
+            typeof parsed.payload.reason !== 'string'
+            || !parsed.payload.reason.trim()
+            || (parsed.payload.dispatch_reference != null && typeof parsed.payload.dispatch_reference !== 'string')
+            || (parsed.payload.follow_up_note != null && typeof parsed.payload.follow_up_note !== 'string')
+            || !Array.isArray(parsed.payload.lines)
+            || parsed.payload.lines.length === 0
+            || parsed.payload.lines.some((line) => {
+                const lineId = parsePositiveSafeId(line?.goods_receipt_qc_result_line_id)
+                const scaledQty = typeof line?.quantity === 'string' ? parseScaledQuantity(line.quantity) : null
+                return lineId === null || scaledQty === null || scaledQty <= 0n
+            })
+        ) {
+            return {
+                status: 'corrupt',
+                snapshot: null,
+                error: 'Payload snapshot retur supplier tidak valid.',
+            }
+        }
     } else if (
         kind === 'reverse_gr'
         || kind === 'reverse_release'
         || kind === 'reverse_qc_transfer'
         || kind === 'reverse_qc_result'
+        || kind === 'reverse_supplier_return'
     ) {
         if (typeof parsed.payload.reason !== 'string' || !parsed.payload.reason.trim()) {
             return {
@@ -1697,13 +1987,17 @@ function normalizeConfirmedRequestId(value) {
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid) ? uuid : null
 }
 
-function isConfirmedReceiptEvidence(value) {
-    return parsePositiveSafeId(value?.receiptId) !== null
+function isConfirmedReceiptEvidence(value, context = null) {
+    const hasReceiptAnchor = parsePositiveSafeId(value?.receiptId) !== null
+    const allowsReturnAnchor = context?.kind !== 'create_po_gr'
+    const hasReturnAnchor = allowsReturnAnchor && parsePositiveSafeId(value?.supplierReturnId) !== null
+    return (hasReceiptAnchor || hasReturnAnchor)
         && (value.grnNumber == null || typeof value.grnNumber === 'string')
+        && (value.returnNumber == null || typeof value.returnNumber === 'string')
         && (value.confirmedAt == null || (typeof value.confirmedAt === 'string' && Number.isFinite(Date.parse(value.confirmedAt))))
 }
 
-export function parseConfirmedMarkerData(rawMarker) {
+export function parseConfirmedMarkerData(rawMarker, context = null) {
     const invalid = { ok: false, latestClientRequestId: null, confirmedByUuid: {}, error: 'Penanda konfirmasi tidak valid. Status pencatatan sebelumnya belum dapat dipastikan.' }
     let parsed
     try {
@@ -1725,14 +2019,16 @@ export function parseConfirmedMarkerData(rawMarker) {
         ) return invalid
         for (const [rawUuid, meta] of Object.entries(parsed.confirmedByUuid)) {
             const uuid = normalizeConfirmedRequestId(rawUuid)
-            if (!uuid || confirmedByUuid[uuid] || !isConfirmedReceiptEvidence(meta)) return invalid
+            if (!uuid || confirmedByUuid[uuid] || !isConfirmedReceiptEvidence(meta, context)) return invalid
             confirmedByUuid[uuid] = meta
         }
         if (!confirmedByUuid[latest]) return invalid
-    } else if ((parsed.version === undefined || parsed.version === 1) && !Object.hasOwn(parsed, 'confirmedByUuid') && isConfirmedReceiptEvidence(parsed)) {
+    } else if ((parsed.version === undefined || parsed.version === 1) && !Object.hasOwn(parsed, 'confirmedByUuid') && isConfirmedReceiptEvidence(parsed, context)) {
         confirmedByUuid[latest] = {
-            receiptId: parsed.receiptId,
+            receiptId: parsed.receiptId ?? null,
             grnNumber: parsed.grnNumber ?? null,
+            ...(parsePositiveSafeId(parsed.supplierReturnId) !== null ? { supplierReturnId: Number(parsed.supplierReturnId) } : {}),
+            ...(parsed.returnNumber != null ? { returnNumber: parsed.returnNumber } : {}),
             confirmedAt: parsed.confirmedAt ?? null,
         }
     } else {
@@ -1769,7 +2065,7 @@ export function inspectCrossTabConfirmedMarker(context, { primaryStorage } = {})
         if (raw === null || raw === undefined) {
             return { status: 'empty', marker: null, error: '' }
         }
-        const data = parseConfirmedMarkerData(raw)
+        const data = parseConfirmedMarkerData(raw, context)
         return data.ok
             ? { status: 'valid', marker: raw, data, error: '' }
             : { status: 'corrupt', marker: null, error: data.error }
@@ -1794,7 +2090,7 @@ export function writeCrossTabConfirmedMarker(context, info = {}, { primaryStorag
     if (!store || typeof store.setItem !== 'function' || typeof store.getItem !== 'function') return null
 
     const normalizedUuid = normalizeConfirmedRequestId(info.clientRequestId)
-    if (!normalizedUuid || !isConfirmedReceiptEvidence(info)) return null
+    if (!normalizedUuid || !isConfirmedReceiptEvidence(info, context)) return null
 
     const existingInspect = inspectCrossTabConfirmedMarker(context, { primaryStorage: store })
     if (existingInspect.status !== 'valid' && existingInspect.status !== 'empty') {
@@ -1804,9 +2100,12 @@ export function writeCrossTabConfirmedMarker(context, info = {}, { primaryStorag
     const mergedByUuid = { ...existingInspect.data?.confirmedByUuid }
 
     const confirmedAt = new Date().toISOString()
+    const hasReturnId = parsePositiveSafeId(info.supplierReturnId) !== null
     mergedByUuid[normalizedUuid] = {
         receiptId: info.receiptId ?? null,
         grnNumber: info.grnNumber ?? null,
+        ...(hasReturnId ? { supplierReturnId: Number(info.supplierReturnId) } : {}),
+        ...(info.returnNumber != null ? { returnNumber: info.returnNumber } : {}),
         confirmedAt,
     }
 
@@ -1816,6 +2115,8 @@ export function writeCrossTabConfirmedMarker(context, info = {}, { primaryStorag
         clientRequestId: normalizedUuid,
         receiptId: info.receiptId ?? null,
         grnNumber: info.grnNumber ?? null,
+        ...(hasReturnId ? { supplierReturnId: Number(info.supplierReturnId) } : {}),
+        ...(info.returnNumber != null ? { returnNumber: info.returnNumber } : {}),
         confirmedAt,
         nonce: Math.random().toString(36).slice(2, 10),
         confirmedByUuid: mergedByUuid,
@@ -1825,7 +2126,7 @@ export function writeCrossTabConfirmedMarker(context, info = {}, { primaryStorag
         store.setItem(key, marker)
         const readBack = store.getItem(key)
         if (readBack !== marker) return null
-        const verifyParsed = parseConfirmedMarkerData(readBack)
+        const verifyParsed = parseConfirmedMarkerData(readBack, context)
         if (!verifyParsed.ok || !verifyParsed.confirmedByUuid[normalizedUuid]) return null
         for (const prevUuid of Object.keys(mergedByUuid)) {
             if (!verifyParsed.confirmedByUuid[prevUuid]) return null
@@ -2138,9 +2439,17 @@ export async function withCrossTabActionLock(
  * If any step fails, the snapshot is preserved (never deleted before marker verification) so retry
  * continues using ONLY the original UUID and payload.
  */
-export async function finalizeConfirmedCreatePoGrSnapshot(
+export async function finalizeConfirmedCrossTabSnapshot(
     context,
-    { expectedClientRequestId, receiptId = null, grnNumber = null },
+    {
+        expectedClientRequestId,
+        receiptId = null,
+        grnNumber = null,
+        supplierReturnId = null,
+        returnNumber = null,
+        actionLabel = 'GR',
+        retryLabel = 'Coba Ulang Pencatatan',
+    },
     deps = {}
 ) {
     const expectedUuid = String(expectedClientRequestId ?? '').trim().toLowerCase()
@@ -2170,7 +2479,7 @@ export async function finalizeConfirmedCreatePoGrSnapshot(
                     reason: 'snapshot_read_failed',
                     marker: null,
                     snapshotPreserved: true,
-                    error: `${snapInspect.error} Snapshot tetap dipertahankan; gunakan "Coba Ulang Pencatatan" dengan UUID asli setelah penyimpanan pulih.`,
+                    error: `${snapInspect.error} Snapshot tetap dipertahankan; gunakan "${retryLabel}" dengan UUID asli setelah penyimpanan pulih.`,
                 }
             }
             if (snapInspect.status === 'valid') {
@@ -2189,7 +2498,7 @@ export async function finalizeConfirmedCreatePoGrSnapshot(
             // Step 1: Write AND read-back verify confirmed marker BEFORE touching snapshot!
             const marker = writeCrossTabConfirmedMarker(
                 context,
-                { clientRequestId: expectedUuid, receiptId, grnNumber },
+                { clientRequestId: expectedUuid, receiptId, grnNumber, supplierReturnId, returnNumber },
                 deps
             )
             const verifiedMarker = marker ? inspectCrossTabConfirmedMarker(context, deps) : null
@@ -2199,7 +2508,7 @@ export async function finalizeConfirmedCreatePoGrSnapshot(
                     reason: 'marker_write_failed',
                     marker: null,
                     snapshotPreserved: true,
-                    error: 'GR berhasil dikonfirmasi di server, namun penanda konfirmasi gagal disimpan/diverifikasi di penyimpanan browser. Snapshot UUID asli tetap dipertahankan agar tab lain tidak membuat GR ganda. Pulihkan penyimpanan lalu klik "Coba Ulang Pencatatan" (UUID asli).',
+                    error: `${actionLabel} berhasil dikonfirmasi di server, namun penanda konfirmasi gagal disimpan/diverifikasi di penyimpanan browser. Snapshot UUID asli tetap dipertahankan agar tab lain tidak membuat dokumen ganda. Pulihkan penyimpanan lalu klik "${retryLabel}" (UUID asli).`,
                 }
             }
 
@@ -2223,7 +2532,7 @@ export async function finalizeConfirmedCreatePoGrSnapshot(
                     reason: 'snapshot_clear_failed',
                     marker,
                     snapshotPreserved: true,
-                    error: `${localVerify.error || sessionVerify.error} Penanda konfirmasi tersimpan, namun penghapusan snapshot gagal diverifikasi. Gunakan "Coba Ulang Pencatatan" dengan UUID asli setelah penyimpanan pulih.`,
+                    error: `${localVerify.error || sessionVerify.error} Penanda konfirmasi tersimpan, namun penghapusan snapshot gagal diverifikasi. Gunakan "${retryLabel}" dengan UUID asli setelah penyimpanan pulih.`,
                 }
             }
 
@@ -2244,11 +2553,69 @@ export async function finalizeConfirmedCreatePoGrSnapshot(
             reason: lockRes.reason,
             marker: null,
             snapshotPreserved: true,
-            error: `${lockRes.error} Snapshot UUID asli tetap dipertahankan; gunakan "Coba Ulang Pencatatan" setelah koordinasi pulih.`,
+            error: `${lockRes.error} Snapshot UUID asli tetap dipertahankan; gunakan "${retryLabel}" setelah koordinasi pulih.`,
         }
     }
 
     return lockRes.value
+}
+
+export async function finalizeConfirmedCreatePoGrSnapshot(
+    context,
+    { expectedClientRequestId, receiptId = null, grnNumber = null },
+    deps = {}
+) {
+    return finalizeConfirmedCrossTabSnapshot(
+        context,
+        {
+            expectedClientRequestId,
+            receiptId,
+            grnNumber,
+            actionLabel: 'GR',
+            retryLabel: 'Coba Ulang Pencatatan',
+        },
+        deps
+    )
+}
+
+export async function finalizeConfirmedSupplierReturnSnapshot(
+    context,
+    { expectedClientRequestId, receiptId = null, grnNumber = null, supplierReturnId = null, returnNumber = null },
+    deps = {}
+) {
+    return finalizeConfirmedCrossTabSnapshot(
+        context,
+        {
+            expectedClientRequestId,
+            receiptId,
+            grnNumber,
+            supplierReturnId,
+            returnNumber,
+            actionLabel: 'Retur supplier',
+            retryLabel: 'Coba Ulang Retur Supplier',
+        },
+        deps
+    )
+}
+
+export async function finalizeConfirmedSupplierReturnReversalSnapshot(
+    context,
+    { expectedClientRequestId, receiptId = null, grnNumber = null, supplierReturnId = null, returnNumber = null },
+    deps = {}
+) {
+    return finalizeConfirmedCrossTabSnapshot(
+        context,
+        {
+            expectedClientRequestId,
+            receiptId,
+            grnNumber,
+            supplierReturnId,
+            returnNumber,
+            actionLabel: 'Pembalikan retur supplier',
+            retryLabel: 'Coba Ulang Reversal',
+        },
+        deps
+    )
 }
 
 /**
@@ -2338,6 +2705,35 @@ export function broadcastCrossTabActionEvent(context, eventPayload = {}, { chann
     return false
 }
 
+export function subscribeCrossTabActionEvents(context, handler, { channelFactory } = {}) {
+    const key = getPendingActionStorageKey(context)
+    if (!key || typeof handler !== 'function') {
+        return () => {}
+    }
+    try {
+        const ChannelCtor = channelFactory ?? globalThis?.BroadcastChannel
+        if (typeof ChannelCtor !== 'function') {
+            return () => {}
+        }
+        const ch = new ChannelCtor(PO_GR_CROSS_TAB_CHANNEL)
+        ch.onmessage = (event) => {
+            const data = event?.data
+            if (!data || data.key !== key) return
+            handler(data)
+        }
+        return () => {
+            try {
+                ch.onmessage = null
+                if (typeof ch.close === 'function') ch.close()
+            } catch {
+                // ignore close failures
+            }
+        }
+    } catch {
+        return () => {}
+    }
+}
+
 /**
  * Atomically coordinates snapshot check/creation and single-flight POST execution across tabs
  * for `create_po_gr` on the exact (userId, companyId, shipmentId) scope using Web Locks exclusively.
@@ -2346,11 +2742,23 @@ export function broadcastCrossTabActionEvent(context, eventPayload = {}, { chann
  * pending snapshot, another tab is currently submitting, or another tab has already confirmed a GR
  * since this tab loaded its summary.
  */
-export async function coordinateCreatePoGrSubmit(
+export async function coordinateCrossTabActionSubmit(
     context,
-    { payload, isRetry = false, expectedConfirmedMarker = null, onExecute },
+    { payload, isRetry = false, expectedConfirmedMarker = null, messages = {}, onExecute },
     deps = {}
 ) {
+    const msg = {
+        storageUnavailableSuffix: 'Aktifkan penyimpanan browser lalu muat ulang sebelum mencatat Goods Receipt PO.',
+        reconcileFailedSuffix: 'Pengiriman ditahan (0 POST) agar tidak menggandakan GR PO. Perbaiki akses penyimpanan lalu muat ulang.',
+        markerFailedSuffix: 'Pengiriman ditahan (0 POST) karena penanda konfirmasi tidak dapat dibaca. Muat ulang setelah penyimpanan pulih.',
+        adoptedExisting: 'Sudah ada pencatatan GR yang belum terkonfirmasi untuk kiriman ini pada tab lain. Gunakan "Coba Ulang Pencatatan" dengan UUID asli.',
+        staleConfirmed: 'Penerimaan GR pada tab lain baru saja terkonfirmasi. Sisa kiriman dimuat ulang; isi form baru hanya jika ingin mencatat penerimaan tambahan.',
+        uuidMismatchRetry: 'Snapshot aktif di tab lain memakai UUID berbeda. Form disinkronkan ke UUID asli yang tersimpan.',
+        inFlightWithSnapshot: 'Pencatatan GR untuk kiriman ini sedang diproses di tab lain dengan UUID yang sama. Tunggu hingga selesai atau gunakan "Coba Ulang Pencatatan" jika hasil belum pasti.',
+        inFlightResolved: 'Pencatatan GR untuk kiriman ini baru saja diproses di tab lain. Ringkasan kiriman sedang dimuat ulang.',
+        ...messages,
+    }
+
     if (!isWebLocksSupported(deps.locks)) {
         return {
             ok: false,
@@ -2367,7 +2775,7 @@ export async function coordinateCreatePoGrSubmit(
             ok: false,
             reason: 'storage_unavailable',
             snapshot: null,
-            error: `${probe.error} Aktifkan penyimpanan browser lalu muat ulang sebelum mencatat Goods Receipt PO.`,
+            error: `${probe.error} ${msg.storageUnavailableSuffix}`,
         }
     }
 
@@ -2382,15 +2790,13 @@ export async function coordinateCreatePoGrSubmit(
             const prepare = await withCrossTabActionLock(
                 context,
                 () => {
-                    // Reconcile localStorage + legacy sessionStorage directly inside the ALREADY-HELD mutex
-                    // (no re-entrant lock acquisition, no unlocked migration overwrite, no resurrection of confirmed legacy).
                     const reconciled = reconcileLegacySnapshotInMutex(context, deps)
                     if (!reconciled.ok) {
                         return {
                             proceed: false,
                             reason: reconciled.reason,
                             snapshot: reconciled.snapshot || null,
-                            error: `${reconciled.error} Pengiriman ditahan (0 POST) agar tidak menggandakan GR PO. Perbaiki akses penyimpanan lalu muat ulang.`,
+                            error: `${reconciled.error} ${msg.reconcileFailedSuffix}`,
                         }
                     }
 
@@ -2400,7 +2806,7 @@ export async function coordinateCreatePoGrSubmit(
                             proceed: false,
                             reason: markerInspect.status === 'corrupt' ? 'marker_corrupt' : 'marker_read_failed',
                             snapshot: null,
-                            error: `${markerInspect.error} Pengiriman ditahan (0 POST) karena penanda konfirmasi tidak dapat dibaca. Muat ulang setelah penyimpanan pulih.`,
+                            error: `${markerInspect.error} ${msg.markerFailedSuffix}`,
                         }
                     }
 
@@ -2413,7 +2819,7 @@ export async function coordinateCreatePoGrSubmit(
                                 proceed: false,
                                 reason: 'adopted_existing',
                                 snapshot: existing,
-                                error: 'Sudah ada pencatatan GR yang belum terkonfirmasi untuk kiriman ini pada tab lain. Gunakan "Coba Ulang Pencatatan" dengan UUID asli.',
+                                error: msg.adoptedExisting,
                             }
                         }
                         if (currentMarker !== expectedConfirmedMarker) {
@@ -2421,7 +2827,7 @@ export async function coordinateCreatePoGrSubmit(
                                 proceed: false,
                                 reason: 'stale_summary_confirmed_elsewhere',
                                 snapshot: null,
-                                error: 'Penerimaan GR pada tab lain baru saja terkonfirmasi. Sisa kiriman dimuat ulang; isi form baru hanya jika ingin mencatat penerimaan tambahan.',
+                                error: msg.staleConfirmed,
                             }
                         }
                         const saved = savePendingActionSnapshot(context, payload, localStore)
@@ -2455,7 +2861,7 @@ export async function coordinateCreatePoGrSubmit(
                             proceed: false,
                             reason: 'adopted_existing',
                             snapshot: existing,
-                            error: 'Snapshot aktif di tab lain memakai UUID berbeda. Form disinkronkan ke UUID asli yang tersimpan.',
+                            error: msg.uuidMismatchRetry,
                         }
                     }
                     return { proceed: true, reason: 'retrying', snapshot: existing, error: '' }
@@ -2503,9 +2909,7 @@ export async function coordinateCreatePoGrSubmit(
                 ok: false,
                 reason: 'in_flight_other_tab',
                 snapshot: snap,
-                error: snap
-                    ? 'Pencatatan GR untuk kiriman ini sedang diproses di tab lain dengan UUID yang sama. Tunggu hingga selesai atau gunakan "Coba Ulang Pencatatan" jika hasil belum pasti.'
-                    : 'Pencatatan GR untuk kiriman ini baru saja diproses di tab lain. Ringkasan kiriman sedang dimuat ulang.',
+                error: snap ? msg.inFlightWithSnapshot : msg.inFlightResolved,
             }
         }
         return {
@@ -2519,6 +2923,145 @@ export async function coordinateCreatePoGrSubmit(
     return inflightResult.value
 }
 
+export async function coordinateCreatePoGrSubmit(
+    context,
+    options,
+    deps = {}
+) {
+    return coordinateCrossTabActionSubmit(context, options, deps)
+}
+
+export async function coordinateSupplierReturnSubmit(
+    context,
+    options,
+    deps = {}
+) {
+    return coordinateCrossTabActionSubmit(
+        context,
+        {
+            ...options,
+            messages: {
+                storageUnavailableSuffix: 'Aktifkan penyimpanan browser lalu muat ulang sebelum mencatat Retur Supplier.',
+                reconcileFailedSuffix: 'Pengiriman ditahan (0 POST) agar tidak menggandakan retur supplier. Perbaiki akses penyimpanan lalu muat ulang.',
+                markerFailedSuffix: 'Pengiriman ditahan (0 POST) karena penanda konfirmasi retur tidak dapat dibaca. Muat ulang setelah penyimpanan pulih.',
+                adoptedExisting: 'Sudah ada pengajuan retur supplier yang belum terkonfirmasi untuk GR ini pada tab lain. Gunakan "Coba Ulang Retur Supplier" dengan UUID asli.',
+                staleConfirmed: 'Retur supplier pada tab lain baru saja terkonfirmasi. Daftar kandidat dan saldo Karantina sedang dimuat ulang.',
+                uuidMismatchRetry: 'Snapshot retur aktif di tab lain memakai UUID berbeda. Form disinkronkan ke UUID asli yang tersimpan.',
+                inFlightWithSnapshot: 'Posting retur supplier untuk GR ini sedang diproses di tab lain dengan UUID yang sama. Tunggu hingga selesai atau gunakan "Coba Ulang Retur Supplier".',
+                inFlightResolved: 'Posting retur supplier baru saja diproses di tab lain. Daftar kandidat dan histori sedang dimuat ulang.',
+                ...(options?.messages || {}),
+            },
+        },
+        deps
+    )
+}
+
+export async function coordinateSupplierReturnReversalSubmit(
+    context,
+    options,
+    deps = {}
+) {
+    return coordinateCrossTabActionSubmit(
+        context,
+        {
+            ...options,
+            messages: {
+                storageUnavailableSuffix: 'Aktifkan penyimpanan browser lalu muat ulang sebelum membalikkan Retur Supplier.',
+                reconcileFailedSuffix: 'Pembalikan ditahan (0 POST) agar tidak mengirim UUID ganda. Perbaiki akses penyimpanan lalu muat ulang.',
+                markerFailedSuffix: 'Pembalikan ditahan (0 POST) karena penanda konfirmasi reversal tidak dapat dibaca. Muat ulang setelah penyimpanan pulih.',
+                adoptedExisting: 'Sudah ada pembalikan retur supplier yang belum terkonfirmasi untuk dokumen ini pada tab lain. Gunakan "Coba Ulang Reversal" dengan UUID asli.',
+                staleConfirmed: 'Pembalikan retur supplier pada tab lain baru saja terkonfirmasi. Data retur sedang dimuat ulang.',
+                uuidMismatchRetry: 'Snapshot reversal di tab lain memakai UUID berbeda. Modal disinkronkan ke UUID asli yang tersimpan.',
+                inFlightWithSnapshot: 'Pembalikan retur supplier sedang diproses di tab lain dengan UUID yang sama. Tunggu hingga selesai atau gunakan "Coba Ulang Reversal".',
+                inFlightResolved: 'Pembalikan retur supplier baru saja diproses di tab lain. Histori dan kandidat sedang dimuat ulang.',
+                ...(options?.messages || {}),
+            },
+        },
+        deps
+    )
+}
+
 export function formatDetailQuantity(value, unitCode = '', unitName = '') {
     return formatStockQuantity(value, unitCode || unitName || '')
 }
+
+export async function fetchCompleteSupplierReturnHistory({
+    companyId,
+    receiptId,
+    listFn,
+    isCurrent = () => true,
+    perPage = 100,
+}) {
+    if (!companyId || !receiptId || typeof listFn !== 'function') {
+        return { status: 'error', rows: [], error: 'Konteks perusahaan atau dokumen GR PO tidak valid.' }
+    }
+    if (!isCurrent()) {
+        return { status: 'stale', rows: [], error: '' }
+    }
+
+    const byId = new Map()
+    const collected = []
+    let page = 1
+    let lastPage = 1
+
+    try {
+        do {
+            if (!isCurrent()) {
+                return { status: 'stale', rows: [], error: '' }
+            }
+            const response = await listFn(companyId, receiptId, {
+                view: 'history',
+                per_page: perPage,
+                page,
+            })
+            if (!isCurrent()) {
+                return { status: 'stale', rows: [], error: '' }
+            }
+            if (!response || !Array.isArray(response.data)) {
+                return {
+                    status: 'error',
+                    rows: [],
+                    error: 'Respons server histori retur supplier tidak lengkap.',
+                }
+            }
+
+            for (const row of response.data) {
+                const rid = Number(row?.id || 0)
+                if (rid > 0) {
+                    if (!byId.has(rid)) {
+                        byId.set(rid, row)
+                        collected.push(row)
+                    } else {
+                        const idx = collected.findIndex((item) => Number(item?.id || 0) === rid)
+                        if (idx >= 0) collected[idx] = row
+                        byId.set(rid, row)
+                    }
+                } else {
+                    collected.push(row)
+                }
+            }
+
+            const parsedLast = Number(response?.meta?.last_page ?? 1)
+            lastPage = Number.isInteger(parsedLast) && parsedLast >= 1 ? parsedLast : 1
+            if (response.data.length === 0 && page >= lastPage) break
+            page += 1
+        } while (page <= lastPage)
+
+        if (!isCurrent()) {
+            return { status: 'stale', rows: [], error: '' }
+        }
+        return { status: 'ready', rows: collected, error: '' }
+    } catch (err) {
+        if (!isCurrent()) {
+            return { status: 'stale', rows: [], error: '' }
+        }
+        return {
+            status: 'error',
+            rows: [],
+            errorObj: err,
+            error: err?.message || 'Gagal memuat daftar retur supplier aktif pada GR ini.',
+        }
+    }
+}
+
+export { parseScaledQuantity, scaledToCanonicalString, formatScaledQuantity }

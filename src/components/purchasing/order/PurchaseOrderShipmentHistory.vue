@@ -117,7 +117,13 @@ const hasAnyQcOrReleaseBreakdown = computed(() => {
             || hasPositiveScaled(row.qc_failed_quantity)
             || hasPositiveScaled(row.quarantine_held_quantity)
             || hasPositiveScaled(row.released_quantity)
+            || hasPositiveScaled(row.supplier_returned_quantity)
         ) {
+            return true
+        }
+    }
+    for (const rec of poReceiptSummaryByPoItemId.value.values()) {
+        if (hasPositiveScaled(rec.quantity_supplier_returned)) {
             return true
         }
     }
@@ -154,6 +160,7 @@ const progressLines = computed(() => {
             qc_failed_quantity: qc?.qc_failed_quantity ?? '0.0000',
             quarantine_held_quantity: qc?.quarantine_held_quantity ?? '0.0000',
             released_quantity: qc?.released_quantity ?? '0.0000',
+            supplier_returned_quantity: rec?.quantity_supplier_returned ?? qc?.supplier_returned_quantity ?? '0.0000',
         }
     })
 })
@@ -175,6 +182,7 @@ const progressColumns = computed(() => {
                 { key: 'qc_failed', label: 'Gagal QC', align: 'right', minWidth: '95px' },
                 { key: 'quarantine', label: 'Karantina', align: 'right', minWidth: '95px' },
                 { key: 'released', label: 'Sudah dilepas', align: 'right', minWidth: '105px' },
+                { key: 'supplier_returned', label: 'Retur supplier', align: 'right', minWidth: '110px' },
             )
         }
         cols.push(
@@ -323,6 +331,9 @@ function countShipmentLots(shipment) {
                                 <td class="text-right tabular-nums whitespace-nowrap font-semibold text-emerald-700">
                                     {{ line.fulfillment_type === 'goods' ? formatStockQuantity(line.released_quantity, lineUnit(line)) : '—' }}
                                 </td>
+                                <td class="text-right tabular-nums whitespace-nowrap font-semibold text-rose-800">
+                                    {{ line.fulfillment_type === 'goods' ? formatStockQuantity(line.supplier_returned_quantity, lineUnit(line)) : '—' }}
+                                </td>
                             </template>
                             <td class="text-right tabular-nums whitespace-nowrap font-bold text-[#014BAA]">
                                 {{ line.fulfillment_type === 'goods' && line.po_fulfillment_remaining_quantity != null ? formatStockQuantity(line.po_fulfillment_remaining_quantity, lineUnit(line)) : '—' }}
@@ -402,6 +413,10 @@ function countShipmentLots(shipment) {
                                 <div>
                                     <dt class="text-slate-500">Sudah dilepas</dt>
                                     <dd class="mt-0.5 font-semibold text-emerald-700 tabular-nums">{{ line.fulfillment_type === 'goods' ? formatStockQuantity(line.released_quantity, lineUnit(line)) : '—' }}</dd>
+                                </div>
+                                <div>
+                                    <dt class="text-slate-500">Retur supplier</dt>
+                                    <dd class="mt-0.5 font-semibold text-rose-800 tabular-nums">{{ line.fulfillment_type === 'goods' ? formatStockQuantity(line.supplier_returned_quantity, lineUnit(line)) : '—' }}</dd>
                                 </div>
                             </template>
                             <div>

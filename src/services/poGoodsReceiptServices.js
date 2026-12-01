@@ -14,6 +14,8 @@ export const PO_GR_PERMISSIONS = {
     qcRead: 'goods-receipts.qc.read',
     qcStage: 'goods-receipts.qc.stage',
     qcInspect: 'goods-receipts.qc.inspect',
+    supplierReturnPost: 'goods-receipts.supplier-return.post',
+    supplierReturnReverse: 'goods-receipts.supplier-return.reverse',
     stockReversalPost: 'stock-reversals.post',
     rfqCreate: 'rfq.create',
     poDestinationVerify: 'purchase-orders.destination.verify',
@@ -100,6 +102,14 @@ export function canReversePoGoodsReceipt(authStore) {
         PO_GR_PERMISSIONS.reverse,
         PO_GR_PERMISSIONS.stockReversalPost,
     ])
+}
+
+export function canPostSupplierReturn(authStore) {
+    return hasAnyStrictPermission(authStore, [PO_GR_PERMISSIONS.supplierReturnPost])
+}
+
+export function canReverseSupplierReturn(authStore) {
+    return hasAnyStrictPermission(authStore, [PO_GR_PERMISSIONS.supplierReturnReverse])
 }
 
 export async function getPoShipmentReceiptSummary(companyId, shipmentId) {
@@ -298,6 +308,45 @@ export async function createGoodsReceiptQcPutaway(companyId, receiptId, payload)
     return {
         status: response.status,
         message: response.data?.message || 'Putaway stok lulus QC ke Bahan Baku berhasil diposting.',
+        data: response.data?.data ?? response.data,
+    }
+}
+
+export async function listGoodsReceiptSupplierReturns(companyId, receiptId, params = {}) {
+    const response = await api.get(
+        `/api/v1/inventory/companies/${companyId}/goods-receipts/${receiptId}/supplier-returns`,
+        { params }
+    )
+    return response.data
+}
+
+export async function getGoodsReceiptSupplierReturn(companyId, supplierReturnId) {
+    const response = await api.get(
+        `/api/v1/inventory/companies/${companyId}/goods-receipt-supplier-returns/${supplierReturnId}`
+    )
+    return response.data?.data ?? response.data
+}
+
+export async function createGoodsReceiptSupplierReturn(companyId, receiptId, payload) {
+    const response = await api.post(
+        `/api/v1/inventory/companies/${companyId}/goods-receipts/${receiptId}/supplier-returns`,
+        payload
+    )
+    return {
+        status: response.status,
+        message: response.data?.message || 'Retur supplier berhasil diposting.',
+        data: response.data?.data ?? response.data,
+    }
+}
+
+export async function reverseGoodsReceiptSupplierReturn(companyId, supplierReturnId, payload) {
+    const response = await api.post(
+        `/api/v1/inventory/companies/${companyId}/goods-receipt-supplier-returns/${supplierReturnId}/reverse`,
+        payload
+    )
+    return {
+        status: response.status,
+        message: response.data?.message || 'Pembalikan retur supplier berhasil diposting.',
         data: response.data?.data ?? response.data,
     }
 }

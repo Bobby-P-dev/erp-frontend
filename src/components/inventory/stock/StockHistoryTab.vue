@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, watch, onMounted } from 'vue'
+import { useRoute } from 'vue-router'
 import { Eye, RefreshCw, AlertCircle, Lock, History, RotateCcw, ArrowRight } from '@lucide/vue'
 import BaseTable from '../../ui/BaseTable.vue'
 import TableDocumentCell from '../../ui/TableDocumentCell.vue'
@@ -36,6 +37,7 @@ const props = defineProps({
 
 const emit = defineEmits(['mutated'])
 
+const route = useRoute()
 const authStore = useAuthStore()
 const { formatDateTime } = useFormatter()
 
@@ -54,12 +56,13 @@ function sourceBadgeVariant(sourceType) {
     if (sourceType === 'stock_opening_balance') return 'blue'
     if (sourceType === 'stock_transfer') return 'emerald'
     if (sourceType === 'stock_reversal') return 'rose'
+    if (sourceType === 'goods_receipt_supplier_return') return 'amber'
     return 'slate'
 }
 
 const selectedWarehouseId = ref('')
 const selectedLocationId = ref('')
-const selectedSourceType = ref('')
+const selectedSourceType = ref(typeof route.query.source_type === 'string' ? route.query.source_type : '')
 const selectedItemId = ref('')
 const locations = ref([])
 const locationsLoading = ref(false)
@@ -236,10 +239,27 @@ watch([selectedLocationId, selectedSourceType, selectedItemId], () => {
     fetchPostings(1)
 })
 
+watch(
+    () => [route.query.source_type, route.query.posting_id],
+    ([qSource, qPosting]) => {
+        if (typeof qSource === 'string' && qSource !== selectedSourceType.value) {
+            selectedSourceType.value = qSource
+        }
+        const pid = Number(qPosting || 0)
+        if (Number.isInteger(pid) && pid > 0 && props.companyId) {
+            openPostingDetail(pid)
+        }
+    }
+)
+
 onMounted(() => {
     if (props.companyId) {
         searchTrackedItems('')
         fetchPostings(1)
+        const pid = Number(route.query.posting_id || 0)
+        if (Number.isInteger(pid) && pid > 0) {
+            openPostingDetail(pid)
+        }
     }
 })
 </script>
@@ -289,6 +309,11 @@ onMounted(() => {
                         <option value="stock_opening_balance">Saldo Awal</option>
                         <option value="stock_transfer">Transfer Stok</option>
                         <option value="stock_reversal">Pembalikan Stok</option>
+                        <option value="po_goods_receipt">Penerimaan PO</option>
+                        <option value="po_goods_receipt_stock_release">Pelepasan Stok PO</option>
+                        <option value="goods_receipt_qc_transfer">Transfer Karantina QC</option>
+                        <option value="goods_receipt_qc_result">Hasil Inspeksi QC</option>
+                        <option value="goods_receipt_supplier_return">Retur Supplier</option>
                     </select>
                 </div>
 
