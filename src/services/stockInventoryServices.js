@@ -9,6 +9,10 @@ export const STOCK_PERMISSIONS = {
     transferPost: 'stock-transfers.post',
     reversalRead: 'stock-reversals.read',
     reversalPost: 'stock-reversals.post',
+    interWarehouseRead: 'inter-warehouse-transfers.read',
+    interWarehouseDispatch: 'inter-warehouse-transfers.dispatch',
+    interWarehouseReceive: 'inter-warehouse-transfers.receive',
+    interWarehouseReverse: 'inter-warehouse-transfers.reverse',
 }
 
 export function isInternalEmployee(authStore) {
@@ -26,6 +30,17 @@ export function hasStockPermission(authStore, permission) {
 export function canAccessStockWorkspace(authStore) {
     if (!isInternalEmployee(authStore)) return false
     return warehouseMasterPermissions.some((permission) => hasStockPermission(authStore, permission))
+}
+
+export function canEnterStockWorkspaceRoute(authStore) {
+    if (canAccessStockWorkspace(authStore)) return true
+    if (!isInternalEmployee(authStore)) return false
+    return [
+        STOCK_PERMISSIONS.interWarehouseRead,
+        STOCK_PERMISSIONS.interWarehouseDispatch,
+        STOCK_PERMISSIONS.interWarehouseReceive,
+        STOCK_PERMISSIONS.interWarehouseReverse,
+    ].some((permission) => hasStockPermission(authStore, permission))
 }
 
 export function extractApiError(error, fallback = 'Terjadi kesalahan saat memproses permintaan.') {

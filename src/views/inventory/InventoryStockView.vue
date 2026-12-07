@@ -6,21 +6,26 @@ import BaseBreadcrumb from '../../components/ui/BaseBreadcrumb.vue'
 import StockBalanceTab from '../../components/inventory/stock/StockBalanceTab.vue'
 import StockHistoryTab from '../../components/inventory/stock/StockHistoryTab.vue'
 import StockOpeningBalanceTab from '../../components/inventory/stock/StockOpeningBalanceTab.vue'
+import InterWarehouseTransferTab from '../../components/inventory/stock/InterWarehouseTransferTab.vue'
 import { useAuthStore } from '../../stores/auth.js'
 import { searchCompanies } from '../../services/companyServices.js'
 import { listWarehouses } from '../../services/warehouseMasterServices.js'
 import {
     STOCK_PERMISSIONS,
     canAccessStockWorkspace,
+    canEnterStockWorkspaceRoute,
     hasStockPermission,
     extractApiError,
 } from '../../services/stockInventoryServices.js'
+import { canReadInterWarehouseTransfers } from '../../services/interWarehouseTransferServices.js'
 
 const route = useRoute()
 const router = useRouter()
 const authStore = useAuthStore()
 
-const canAccess = computed(() => canAccessStockWorkspace(authStore))
+const canViewStockLedger = computed(() => canAccessStockWorkspace(authStore))
+const canViewInterWarehouse = computed(() => canReadInterWarehouseTransfers(authStore))
+const canAccess = computed(() => canEnterStockWorkspaceRoute(authStore))
 const isSuperAdmin = computed(() =>
     authStore.user?.account_type === 'employee'
     && (authStore.user?.roles || []).some((role) => (role?.name ?? role) === 'Super Admin')
@@ -32,17 +37,21 @@ const ownCompanyId = computed(() =>
     ?? ''
 )
 
-const canManageOpeningBalance = computed(() => hasStockPermission(authStore, STOCK_PERMISSIONS.openingBalanceManage))
-const canReadOpeningBalance = computed(() => hasStockPermission(authStore, STOCK_PERMISSIONS.openingBalanceRead))
-const canPostTransfer = computed(() => hasStockPermission(authStore, STOCK_PERMISSIONS.transferPost))
+const canManageOpeningBalance = computed(() => canViewStockLedger.value && hasStockPermission(authStore, STOCK_PERMISSIONS.openingBalanceManage))
+const canReadOpeningBalance = computed(() => canViewStockLedger.value && hasStockPermission(authStore, STOCK_PERMISSIONS.openingBalanceRead))
+const canPostTransfer = computed(() => canViewStockLedger.value && hasStockPermission(authStore, STOCK_PERMISSIONS.transferPost))
 
 const tabs = computed(() => {
-    const items = [
-        { id: 'balances', label: 'Saldo Stok' },
-        { id: 'history', label: 'Riwayat Mutasi' },
-    ]
+    const items = []
+    if (canViewStockLedger.value) {
+        items.push({ id: 'balances', label: 'Saldo Stok' })
+        items.push({ id: 'history', label: 'Riwayat Mutasi' })
+    }
     if (canReadOpeningBalance.value || canManageOpeningBalance.value) {
         items.push({ id: 'opening-balances', label: 'Saldo Awal' })
+    }
+    if (canViewInterWarehouse.value) {
+        items.push({ id: 'inter-warehouse-transfers', label: 'Transfer Antargudang' })
     }
     return items
 })
@@ -65,8 +74,9 @@ const selectedCompanyName = computed(() => {
 })
 
 function syncTabFromRoute() {
-    const raw = String(route.query.tab || 'balances')
-    activeTab.value = validTabIds.value.includes(raw) ? raw : 'balances'
+    const raw = String(route.query.tab || '')
+    const fallback = validTabIds.value[0] || 'balances'
+    activeTab.value = validTabIds.value.includes(raw) ? raw : fallback
 }
 
 function selectTab(tabId) {
@@ -76,11 +86,25 @@ function selectTab(tabId) {
     router.replace({ name: 'user.inventory.stock', query })
 }
 
+function handleOpenLedgerPosting({ sourceType, postingId }) {
+    if (!canViewStockLedger.value || !postingId) return
+    activeTab.value = 'history'
+    router.replace({
+        name: 'user.inventory.stock',
+        query: {
+            ...route.query,
+            tab: 'history',
+            source_type: sourceType || undefined,
+            posting_id: String(postingId),
+        },
+    })
+}
+
 async function loadWarehouses() {
     const req = ++warehouseRequest
     warehouses.value = []
     headerError.value = ''
-    if (!companyId.value) return
+    if (!companyId.value || !canViewStockLedger.value) return
 
     warehousesLoading.value = true
     try {
@@ -124,7 +148,7 @@ function handleCompanyChange() {
     }
 }
 
-watch(() => route.query.tab, () => {
+watch(() => [route.query.tab, validTabIds.value.join(',')], () => {
     syncTabFromRoute()
 })
 
@@ -147,7 +171,7 @@ onMounted(async () => {
             <Lock class="w-8 h-8 text-rose-600 mx-auto" />
             <h1 class="text-base font-semibold text-rose-900">Akses Workspace Stok Ditolak</h1>
             <p class="text-sm text-rose-700">
-                Halaman ini hanya tersedia untuk pegawai internal dengan izin baca atau kelola master gudang.
+                Halaman ini hanya tersedia untuk pegawai internal dengan izin baca/kelola master gudang atau izin transfer antargudang.
             </p>
         </div>
 
@@ -163,7 +187,7 @@ onMounted(async () => {
                             Stok Gudang
                         </h1>
                         <p class="text-sm text-slate-500 mt-1">
-                            Pantau saldo fisik, riwayat ledger mutasi, saldo awal hitung fisik, dan transfer antar lokasi dalam satu gudang.
+                            Pantau saldo fisik, riwayat ledger mutasi, saldo awal hitung fisik, transfer internal antar lokasi, dan transfer antargudang.
                         </p>
                     </div>
                 </div>
@@ -261,6 +285,16 @@ onMounted(async () => {
                     :warehouses="warehouses"
                     :refresh-key="refreshKey"
                     @mutated="refreshKey++"
+                />
+
+                <InterWarehouseTransferTab
+                    v-else-if="activeTab === 'inter-warehouse-transfers'"
+                    :company-id="companyId"
+                    :warehouses="warehouses"
+                    :can-view-ledger="canViewStockLedger"
+                    :refresh-key="refreshKey"
+                    @mutated="refreshKey++"
+                    @open-ledger-posting="handleOpenLedgerPosting"
                 />
             </div>
         </template>

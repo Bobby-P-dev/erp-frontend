@@ -2,6 +2,7 @@ import { useAuthStore } from '../../stores/auth.js'
 import {
     STOCK_PERMISSIONS,
     canAccessStockWorkspace,
+    canEnterStockWorkspaceRoute,
     hasStockPermission,
 } from '../../services/stockInventoryServices.js'
 import {
@@ -10,6 +11,13 @@ import {
     canReadCustomsQueue,
     canReadQcQueue,
 } from '../../services/poGoodsReceiptServices.js'
+
+const requireStockWorkspaceEntry = () => () => {
+    const auth = useAuthStore()
+    if (!canEnterStockWorkspaceRoute(auth)) {
+        return { name: 'user.dashboard' }
+    }
+}
 
 const requireStockAccess = (extraPermissions = []) => () => {
     const auth = useAuthStore()
@@ -61,7 +69,7 @@ export const inventoryRoutes = [
                 name: 'user.inventory.stock',
                 component: () => import('../../views/inventory/InventoryStockView.vue'),
                 meta: { requiresAuth: true, title: 'Stok Gudang' },
-                beforeEnter: requireStockAccess(),
+                beforeEnter: requireStockWorkspaceEntry(),
             },
             {
                 path: 'stock/opening-balances/create',

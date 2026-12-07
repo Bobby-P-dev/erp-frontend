@@ -55,6 +55,8 @@ const columns = [
 function sourceBadgeVariant(sourceType) {
     if (sourceType === 'stock_opening_balance') return 'blue'
     if (sourceType === 'stock_transfer') return 'emerald'
+    if (sourceType === 'stock_inter_warehouse_dispatch') return 'blue'
+    if (sourceType === 'stock_inter_warehouse_receipt') return 'emerald'
     if (sourceType === 'stock_reversal') return 'rose'
     if (sourceType === 'goods_receipt_supplier_return') return 'amber'
     return 'slate'
@@ -308,6 +310,8 @@ onMounted(() => {
                         <option value="">Semua Sumber</option>
                         <option value="stock_opening_balance">Saldo Awal</option>
                         <option value="stock_transfer">Transfer Stok</option>
+                        <option value="stock_inter_warehouse_dispatch">Pengiriman Antargudang</option>
+                        <option value="stock_inter_warehouse_receipt">Penerimaan Antargudang</option>
                         <option value="stock_reversal">Pembalikan Stok</option>
                         <option value="po_goods_receipt">Penerimaan PO</option>
                         <option value="po_goods_receipt_stock_release">Pelepasan Stok PO</option>

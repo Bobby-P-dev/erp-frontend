@@ -8,11 +8,14 @@ export const LOCATION_TYPE_LABELS = {
     raw_material: 'Bahan Baku',
     work_in_progress: 'Barang Dalam Proses (WIP)',
     finished_goods: 'Barang Jadi',
+    transit: 'Transit',
 }
 
 export const SOURCE_TYPE_LABELS = {
     stock_opening_balance: 'Saldo Awal',
     stock_transfer: 'Transfer Stok',
+    stock_inter_warehouse_dispatch: 'Pengiriman Antargudang',
+    stock_inter_warehouse_receipt: 'Penerimaan Antargudang',
     stock_reversal: 'Pembalikan Stok',
     po_goods_receipt: 'Penerimaan PO',
     po_goods_receipt_stock_release: 'Pelepasan Stok PO',

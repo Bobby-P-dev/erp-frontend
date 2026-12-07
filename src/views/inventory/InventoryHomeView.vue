@@ -11,6 +11,7 @@ import {
 } from '../../services/poGoodsReceiptServices.js'
 import {
     canAccessStockWorkspace,
+    canEnterStockWorkspaceRoute,
     listStockBalances,
 } from '../../services/stockInventoryServices.js'
 import BaseBreadcrumb from '../../components/ui/BaseBreadcrumb.vue'
@@ -36,7 +37,7 @@ const companyId = computed(() => {
 })
 
 const menuGroups = computed(() => {
-    const stockWorkspace = canAccessStockWorkspace(authStore)
+    const stockWorkspace = canEnterStockWorkspaceRoute(authStore)
     const canQc = canReadQcQueue(authStore)
     const canExim = canReadCustomsQueue(authStore)
 
