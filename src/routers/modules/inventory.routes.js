@@ -11,6 +11,10 @@ import {
     canReadCustomsQueue,
     canReadQcQueue,
 } from '../../services/poGoodsReceiptServices.js'
+import {
+    canViewManufacturingBoms,
+    canViewManufacturingWorkOrders,
+} from '../../services/manufacturingServices.js'
 
 const requireStockWorkspaceEntry = () => () => {
     const auth = useAuthStore()
@@ -122,6 +126,20 @@ export const inventoryRoutes = [
                 component: () => import('../../views/inventory/QcInspectionQueueView.vue'),
                 meta: { requiresAuth: true, title: 'Antrean Inspeksi QC' },
                 beforeEnter: requirePoGrGuard(canReadQcQueue),
+            },
+            {
+                path: 'boms',
+                name: 'user.inventory.boms',
+                component: () => import('../../views/inventory/ManufacturingBomView.vue'),
+                meta: { requiresAuth: true, title: 'Bill of Materials (BOM)' },
+                beforeEnter: requirePoGrGuard(canViewManufacturingBoms),
+            },
+            {
+                path: 'work-orders',
+                name: 'user.inventory.work-orders',
+                component: () => import('../../views/inventory/ManufacturingWorkOrderView.vue'),
+                meta: { requiresAuth: true, title: 'Work Order Manufaktur' },
+                beforeEnter: requirePoGrGuard(canViewManufacturingWorkOrders),
             },
         ],
     },

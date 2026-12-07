@@ -14,6 +14,12 @@ import {
     canEnterStockWorkspaceRoute,
     listStockBalances,
 } from '../../services/stockInventoryServices.js'
+import {
+    canViewManufacturingBoms,
+    canViewManufacturingWorkOrders,
+    listManufacturingBoms,
+    listManufacturingWorkOrders,
+} from '../../services/manufacturingServices.js'
 import BaseBreadcrumb from '../../components/ui/BaseBreadcrumb.vue'
 import {
     Boxes,
@@ -26,6 +32,8 @@ import {
     BookOpen,
     ChevronDown,
     PackagePlus,
+    Layers,
+    ClipboardList,
 } from '@lucide/vue'
 
 const authStore = useAuthStore()
@@ -40,6 +48,8 @@ const menuGroups = computed(() => {
     const stockWorkspace = canEnterStockWorkspaceRoute(authStore)
     const canQc = canReadQcQueue(authStore)
     const canExim = canReadCustomsQueue(authStore)
+    const canBoms = canViewManufacturingBoms(authStore)
+    const canWorkOrders = canViewManufacturingWorkOrders(authStore)
 
     return [
         {
@@ -105,6 +115,36 @@ const menuGroups = computed(() => {
                 },
             ],
         },
+        {
+            title: 'Perencanaan produksi (Manufaktur)',
+            description: 'Susun resep Bill of Materials (BOM) berversi dan kelola rencana Work Order per gudang produksi.',
+            items: [
+                {
+                    key: 'boms',
+                    title: 'Bill of Materials (BOM)',
+                    label: 'Resep produksi & revisi',
+                    description: 'Buat draft komposisi bahan satu tingkat, kelola revisi aktif, dan telusuri histori resep produk.',
+                    to: { name: 'user.inventory.boms' },
+                    icon: Layers,
+                    allowed: canBoms,
+                    lockedLabel: 'Akses khusus BOM',
+                    unit: 'revisi BOM',
+                    tone: 'blue',
+                },
+                {
+                    key: 'workOrders',
+                    title: 'Work Order',
+                    label: 'Rencana produksi & kecukupan bahan',
+                    description: 'Buat rencana produksi dari revisi BOM aktif, tinjau kebutuhan serta kecukupan stok terkini, lalu rilis atau batalkan draft.',
+                    to: { name: 'user.inventory.work-orders' },
+                    icon: ClipboardList,
+                    allowed: canWorkOrders,
+                    lockedLabel: 'Akses khusus Work Order',
+                    unit: 'work order',
+                    tone: 'teal',
+                },
+            ],
+        },
     ]
 })
 
@@ -133,6 +173,8 @@ const counts = ref({
     qcQueue: null,
     customsQueue: null,
     stock: null,
+    boms: null,
+    workOrders: null,
 })
 
 const getCardBadge = (item) => {
@@ -200,6 +242,26 @@ const fetchSummaryCounts = async () => {
             listStockBalances(cid, { per_page: 1 })
                 .then((res) => {
                     counts.value.stock = res?.meta?.total ?? (Array.isArray(res?.data) ? res.data.length : null)
+                })
+                .catch(() => {})
+        )
+    }
+
+    if (cid && canViewManufacturingBoms(authStore)) {
+        tasks.push(
+            listManufacturingBoms(cid, { per_page: 1 })
+                .then((res) => {
+                    counts.value.boms = res?.meta?.total ?? (Array.isArray(res?.data) ? res.data.length : null)
+                })
+                .catch(() => {})
+        )
+    }
+
+    if (cid && canViewManufacturingWorkOrders(authStore)) {
+        tasks.push(
+            listManufacturingWorkOrders(cid, { per_page: 1 })
+                .then((res) => {
+                    counts.value.workOrders = res?.meta?.total ?? (Array.isArray(res?.data) ? res.data.length : null)
                 })
                 .catch(() => {})
         )
