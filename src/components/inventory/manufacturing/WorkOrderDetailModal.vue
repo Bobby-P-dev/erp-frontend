@@ -2,6 +2,7 @@
 import { ref, computed, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { X, CheckCircle2, Ban, Pencil, AlertCircle, Info, ExternalLink } from '@lucide/vue'
+import WorkOrderOperationsPanel from './WorkOrderOperationsPanel.vue'
 import {
     releaseManufacturingWorkOrder,
     cancelManufacturingWorkOrder,
@@ -13,11 +14,13 @@ import { showSuccess, showError } from '../../../utils/swal.js'
 const props = defineProps({
     open: { type: Boolean, default: false },
     companyId: { type: [Number, String], required: true },
+    userId: { type: [Number, String], default: null },
+    authStore: { type: Object, default: null },
     workOrder: { type: Object, default: null },
     canViewBoms: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['close', 'edit', 'updated', 'reload', 'scope-lost'])
+const emit = defineEmits(['close', 'edit', 'updated', 'reload', 'operational-reload', 'scope-lost'])
 
 const confirmMode = ref('') // '' | 'release' | 'cancel'
 const submitting = ref(false)
@@ -38,6 +41,22 @@ const hasShortage = computed(() =>
 
 const hasNotComparable = computed(() =>
     (props.workOrder?.lines || []).some((line) => line.availability_status === 'not_comparable')
+)
+
+const isOperationalStatus = computed(() =>
+    props.workOrder?.status === 'released' || props.workOrder?.status === 'closed'
+)
+
+const hasOutputProgress = computed(() =>
+    isOperationalStatus.value || props.workOrder?.quantity_produced !== undefined
+)
+
+const hasMaterialProgress = computed(() =>
+    isOperationalStatus.value || (props.workOrder?.lines || []).some((line) => line.quantity_issued !== undefined)
+)
+
+const hasRawMaterialAvailable = computed(() =>
+    (props.workOrder?.lines || []).some((line) => line.raw_material_quantity_available !== undefined)
 )
 
 watch(
@@ -203,16 +222,68 @@ async function executeTransition(mode) {
                         <p class="mt-0.5 text-slate-800">{{ workOrder.created_by_user?.name || '-' }}</p>
                     </div>
                     <div class="sm:col-span-2">
-                        <p class="text-xs text-slate-500">Dirilis / Dibatalkan</p>
+                        <p class="text-xs text-slate-500">Dirilis / Ditutup / Dibatalkan</p>
                         <p class="mt-0.5 text-xs text-slate-700">
                             <span v-if="workOrder.released_by_user">Dirilis: {{ workOrder.released_by_user.name }}</span>
-                            <span v-if="workOrder.cancelled_by_user">Dibatalkan: {{ workOrder.cancelled_by_user.name }}</span>
-                            <span v-if="!workOrder.released_by_user && !workOrder.cancelled_by_user">-</span>
+                            <span v-if="workOrder.closed_by_user"> · Ditutup: {{ workOrder.closed_by_user.name }}</span>
+                            <span v-if="workOrder.cancelled_by_user"> · Dibatalkan: {{ workOrder.cancelled_by_user.name }}</span>
+                            <span v-if="!workOrder.released_by_user && !workOrder.closed_by_user && !workOrder.cancelled_by_user">-</span>
+                        </p>
+                        <p v-if="workOrder.closed_reason" class="mt-0.5 text-xs text-blue-800" data-testid="wo-detail-closed-reason">
+                            Alasan Penutupan: {{ workOrder.closed_reason }}
                         </p>
                     </div>
                     <div v-if="workOrder.note" class="sm:col-span-3">
                         <p class="text-xs text-slate-500">Catatan</p>
                         <p class="mt-0.5 text-slate-700">{{ workOrder.note }}</p>
+                    </div>
+                </div>
+
+                <!-- Production Output Progress Summary (Sprint 9) -->
+                <div v-if="hasOutputProgress" class="rounded-xl border border-slate-200 bg-white p-4" data-testid="wo-output-progress">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-600">Progres Output Produksi</h3>
+                        <span class="text-[11px] text-slate-500">
+                            Masuk Barang Jadi menampilkan progres produksi WO; saldo stok terkini mengikuti ledger.
+                        </span>
+                    </div>
+                    <div class="mt-3 grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-3 lg:grid-cols-6">
+                        <div class="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
+                            <p class="text-[11px] text-slate-500">Diproduksi</p>
+                            <p class="mt-0.5 font-semibold tabular-nums text-slate-900" data-testid="wo-progress-produced">
+                                {{ workOrder.quantity_produced ?? '0.0000' }} {{ workOrder.product_unit_code }}
+                            </p>
+                        </div>
+                        <div class="rounded-lg border border-indigo-100 bg-indigo-50/50 p-2.5">
+                            <p class="text-[11px] text-indigo-700">Menunggu Inspeksi QC</p>
+                            <p class="mt-0.5 font-semibold tabular-nums text-indigo-900" data-testid="wo-progress-pending-qc">
+                                {{ workOrder.quantity_pending_qc ?? '0.0000' }} {{ workOrder.product_unit_code }}
+                            </p>
+                        </div>
+                        <div class="rounded-lg border border-amber-100 bg-amber-50/50 p-2.5">
+                            <p class="text-[11px] text-amber-800">Lulus Tunggu Putaway</p>
+                            <p class="mt-0.5 font-semibold tabular-nums text-amber-900" data-testid="wo-progress-pending-putaway">
+                                {{ workOrder.quantity_passed_pending_putaway ?? '0.0000' }} {{ workOrder.product_unit_code }}
+                            </p>
+                        </div>
+                        <div class="rounded-lg border border-emerald-100 bg-emerald-50/50 p-2.5">
+                            <p class="text-[11px] text-emerald-700">Masuk Barang Jadi (Progres)</p>
+                            <p class="mt-0.5 font-semibold tabular-nums text-emerald-900" data-testid="wo-progress-finished-goods">
+                                {{ workOrder.quantity_finished_goods ?? '0.0000' }} {{ workOrder.product_unit_code }}
+                            </p>
+                        </div>
+                        <div class="rounded-lg border border-rose-100 bg-rose-50/50 p-2.5">
+                            <p class="text-[11px] text-rose-700">Gagal di Karantina</p>
+                            <p class="mt-0.5 font-semibold tabular-nums text-rose-900" data-testid="wo-progress-failed">
+                                {{ workOrder.quantity_failed ?? '0.0000' }} {{ workOrder.product_unit_code }}
+                            </p>
+                        </div>
+                        <div class="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
+                            <p class="text-[11px] text-slate-500">Sisa Target</p>
+                            <p class="mt-0.5 font-semibold tabular-nums text-slate-900" data-testid="wo-progress-remaining">
+                                {{ workOrder.quantity_remaining_to_produce ?? workOrder.target_quantity }} {{ workOrder.product_unit_code }}
+                            </p>
+                        </div>
                     </div>
                 </div>
 
@@ -282,38 +353,54 @@ async function executeTransition(mode) {
                     </div>
                 </div>
 
-                <!-- Requirements & Availability Table -->
+                <!-- Requirements, Availability & Material Progress Table -->
                 <div>
-                    <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-600">Rincian Kebutuhan & Ketersediaan Bahan</h3>
+                    <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-600">Rincian Kebutuhan, Ketersediaan & Progres Bahan</h3>
+                        <span v-if="hasRawMaterialAvailable" class="text-[11px] text-slate-500">
+                            Ketersediaan Bahan Baku bersifat agregat; saldo di lokasi asal divalidasi backend saat pengeluaran.
+                        </span>
+                    </div>
                     <div class="overflow-x-auto rounded-xl border border-slate-200">
                         <table class="min-w-full divide-y divide-slate-200 text-sm" data-testid="wo-lines-table">
                             <thead class="bg-slate-50 text-left text-xs font-semibold uppercase text-slate-600">
                                 <tr>
-                                    <th class="px-4 py-2.5">Bahan (Snapshot)</th>
-                                    <th class="px-4 py-2.5 text-right">Resep BOM</th>
-                                    <th class="px-4 py-2.5 text-right">Kebutuhan</th>
-                                    <th class="px-4 py-2.5 text-right">Tersedia Terkini</th>
-                                    <th class="px-4 py-2.5 text-right">Kekurangan</th>
-                                    <th class="px-4 py-2.5">Status Saldo</th>
+                                    <th class="px-3 py-2.5">Bahan (Snapshot)</th>
+                                    <th class="px-3 py-2.5 text-right">Resep BOM</th>
+                                    <th class="px-3 py-2.5 text-right">Kebutuhan</th>
+                                    <th class="px-3 py-2.5 text-right">Tersedia Terkini</th>
+                                    <th v-if="hasRawMaterialAvailable" class="px-3 py-2.5 text-right">Bahan Baku (Agregat)</th>
+                                    <th class="px-3 py-2.5 text-right">Kekurangan</th>
+                                    <th class="px-3 py-2.5">Status Saldo</th>
+                                    <th v-if="hasMaterialProgress" class="px-3 py-2.5 text-right">Terbit Bruto</th>
+                                    <th v-if="hasMaterialProgress" class="px-3 py-2.5 text-right">Dikembalikan</th>
+                                    <th v-if="hasMaterialProgress" class="px-3 py-2.5 text-right">Terbit Bersih</th>
+                                    <th v-if="hasMaterialProgress" class="px-3 py-2.5 text-right">Dikonsumsi</th>
+                                    <th v-if="hasMaterialProgress" class="px-3 py-2.5 text-right">Tersisa WIP</th>
+                                    <th v-if="hasMaterialProgress" class="px-3 py-2.5 text-right">Sisa Jatah Keluar</th>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-100 bg-white">
                                 <tr v-for="(line, idx) in workOrder.lines || []" :key="line.id" :data-testid="`wo-line-row-${idx}`">
-                                    <td class="px-4 py-2.5">
+                                    <td class="px-3 py-2.5">
                                         <div class="font-medium text-slate-900">{{ line.component_item_code }}</div>
                                         <div class="text-xs text-slate-500">{{ line.component_item_name }}</div>
                                     </td>
-                                    <td class="px-4 py-2.5 text-right tabular-nums text-slate-600">
+                                    <td class="px-3 py-2.5 text-right tabular-nums text-slate-600">
                                         {{ line.bom_quantity }} {{ line.unit_code }}
                                     </td>
-                                    <td class="px-4 py-2.5 text-right font-semibold tabular-nums text-slate-900" :data-testid="`wo-line-required-${idx}`">
+                                    <td class="px-3 py-2.5 text-right font-semibold tabular-nums text-slate-900" :data-testid="`wo-line-required-${idx}`">
                                         {{ line.quantity_required }} {{ line.unit_code }}
                                     </td>
-                                    <td class="px-4 py-2.5 text-right tabular-nums text-slate-800" :data-testid="`wo-line-available-${idx}`">
+                                    <td class="px-3 py-2.5 text-right tabular-nums text-slate-800" :data-testid="`wo-line-available-${idx}`">
                                         <span v-if="line.availability_status === 'not_comparable'" class="text-slate-400">—</span>
                                         <span v-else>{{ line.quantity_available }} {{ line.unit_code }}</span>
                                     </td>
-                                    <td class="px-4 py-2.5 text-right tabular-nums" :data-testid="`wo-line-shortage-${idx}`">
+                                    <td v-if="hasRawMaterialAvailable" class="px-3 py-2.5 text-right tabular-nums text-slate-700" :data-testid="`wo-line-raw-available-${idx}`">
+                                        <span v-if="line.availability_status === 'not_comparable' || line.raw_material_quantity_available === null || line.raw_material_quantity_available === undefined" class="text-slate-400">—</span>
+                                        <span v-else>{{ line.raw_material_quantity_available }} {{ line.unit_code }}</span>
+                                    </td>
+                                    <td class="px-3 py-2.5 text-right tabular-nums" :data-testid="`wo-line-shortage-${idx}`">
                                         <span v-if="line.availability_status === 'not_comparable'" class="text-slate-400">—</span>
                                         <span
                                             v-else
@@ -322,7 +409,7 @@ async function executeTransition(mode) {
                                             {{ line.quantity_shortage }} {{ line.unit_code }}
                                         </span>
                                     </td>
-                                    <td class="px-4 py-2.5">
+                                    <td class="px-3 py-2.5">
                                         <span
                                             v-if="line.availability_status === 'not_comparable'"
                                             class="inline-flex rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700"
@@ -345,11 +432,40 @@ async function executeTransition(mode) {
                                             Cukup
                                         </span>
                                     </td>
+                                    <td v-if="hasMaterialProgress" class="px-3 py-2.5 text-right tabular-nums text-slate-700" :data-testid="`wo-line-issued-${idx}`">
+                                        {{ line.quantity_issued ?? '0.0000' }} {{ line.unit_code }}
+                                    </td>
+                                    <td v-if="hasMaterialProgress" class="px-3 py-2.5 text-right tabular-nums text-slate-700" :data-testid="`wo-line-returned-${idx}`">
+                                        {{ line.quantity_returned ?? '0.0000' }} {{ line.unit_code }}
+                                    </td>
+                                    <td v-if="hasMaterialProgress" class="px-3 py-2.5 text-right tabular-nums text-slate-800" :data-testid="`wo-line-net-issued-${idx}`">
+                                        {{ line.quantity_net_issued ?? '0.0000' }} {{ line.unit_code }}
+                                    </td>
+                                    <td v-if="hasMaterialProgress" class="px-3 py-2.5 text-right tabular-nums text-slate-800" :data-testid="`wo-line-consumed-${idx}`">
+                                        {{ line.quantity_consumed ?? '0.0000' }} {{ line.unit_code }}
+                                    </td>
+                                    <td v-if="hasMaterialProgress" class="px-3 py-2.5 text-right font-semibold tabular-nums text-blue-800" :data-testid="`wo-line-in-wip-${idx}`">
+                                        {{ line.quantity_in_wip ?? '0.0000' }} {{ line.unit_code }}
+                                    </td>
+                                    <td v-if="hasMaterialProgress" class="px-3 py-2.5 text-right tabular-nums text-slate-700" :data-testid="`wo-line-remaining-issue-${idx}`">
+                                        {{ line.quantity_remaining_to_issue ?? line.quantity_required }} {{ line.unit_code }}
+                                    </td>
                                 </tr>
                             </tbody>
                         </table>
                     </div>
                 </div>
+
+                <!-- Sprint 9 Operational Production Panel (released & closed WOs) -->
+                <WorkOrderOperationsPanel
+                    v-if="isOperationalStatus && authStore"
+                    :company-id="companyId"
+                    :user-id="userId"
+                    :auth-store="authStore"
+                    :work-order="workOrder"
+                    @refresh-wo="emit('operational-reload', $event)"
+                    @scope-lost="emit('scope-lost', $event)"
+                />
             </div>
 
             <!-- Footer actions driven strictly by resource flags -->

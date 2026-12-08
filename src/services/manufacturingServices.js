@@ -5,7 +5,7 @@ import {
     isInternalEmployee,
     listStockItems,
 } from './stockInventoryServices.js'
-import { listWarehouses } from './warehouseMasterServices.js'
+import { listWarehouses, listWarehouseLocations } from './warehouseMasterServices.js'
 
 export const MANUFACTURING_BOM_PERMISSIONS = {
     view: 'manufacturing-boms.view',
@@ -17,6 +17,13 @@ export const MANUFACTURING_WO_PERMISSIONS = {
     view: 'manufacturing-work-orders.view',
     manageDraft: 'manufacturing-work-orders.manage-draft',
     manageStatus: 'manufacturing-work-orders.manage-status',
+    issueMaterials: 'manufacturing-work-orders.issue-materials',
+    postProductionBatches: 'manufacturing-work-orders.post-production-batches',
+    returnMaterials: 'manufacturing-work-orders.return-materials',
+    inspectProduction: 'manufacturing-work-orders.inspect-production',
+    putawayProduction: 'manufacturing-work-orders.putaway-production',
+    reverseProduction: 'manufacturing-work-orders.reverse-production',
+    manageClosure: 'manufacturing-work-orders.manage-closure',
 }
 
 export const BOM_STATUSES = {
@@ -28,7 +35,16 @@ export const BOM_STATUSES = {
 export const WO_STATUSES = {
     draft: 'draft',
     released: 'released',
+    closed: 'closed',
     cancelled: 'cancelled',
+}
+
+export const PRODUCTION_REVERSAL_SOURCE_TYPES = {
+    materialIssue: 'material_issue',
+    productionBatch: 'production_batch',
+    materialReturn: 'material_return',
+    qcResult: 'qc_result',
+    putaway: 'putaway',
 }
 
 export function canViewManufacturingBoms(authStore) {
@@ -198,6 +214,105 @@ export async function cancelManufacturingWorkOrder(companyId, workOrderId, paylo
     return res.data?.data ?? res.data
 }
 
+// --- Work Order Operational Production Endpoints (Sprint 9 Fase 2-4) ---
+
+const workOrderOpPath = (companyId, workOrderId, suffix) =>
+    `${workOrdersPath(companyId)}/${workOrderId}/${suffix}`
+
+export async function listWorkOrderMaterialIssues(companyId, workOrderId, params = {}) {
+    const query = pickAllowedParams(params, ['page', 'per_page'])
+    const res = await api.get(workOrderOpPath(companyId, workOrderId, 'material-issues'), { params: query })
+    return normalizePaginatedResponse(res.data, Number(query.page ?? 1), Number(query.per_page ?? 25))
+}
+
+export async function createWorkOrderMaterialIssue(companyId, workOrderId, payload) {
+    const res = await api.post(workOrderOpPath(companyId, workOrderId, 'material-issues'), payload)
+    return { status: res.status, data: res.data?.data ?? res.data }
+}
+
+export async function listWorkOrderProductionBatches(companyId, workOrderId, params = {}) {
+    const query = pickAllowedParams(params, ['page', 'per_page'])
+    const res = await api.get(workOrderOpPath(companyId, workOrderId, 'production-batches'), { params: query })
+    return normalizePaginatedResponse(res.data, Number(query.page ?? 1), Number(query.per_page ?? 25))
+}
+
+export async function createWorkOrderProductionBatch(companyId, workOrderId, payload) {
+    const res = await api.post(workOrderOpPath(companyId, workOrderId, 'production-batches'), payload)
+    return { status: res.status, data: res.data?.data ?? res.data }
+}
+
+export async function listWorkOrderMaterialReturns(companyId, workOrderId, params = {}) {
+    const query = pickAllowedParams(params, ['page', 'per_page'])
+    const res = await api.get(workOrderOpPath(companyId, workOrderId, 'material-returns'), { params: query })
+    return normalizePaginatedResponse(res.data, Number(query.page ?? 1), Number(query.per_page ?? 25))
+}
+
+export async function createWorkOrderMaterialReturn(companyId, workOrderId, payload) {
+    const res = await api.post(workOrderOpPath(companyId, workOrderId, 'material-returns'), payload)
+    return { status: res.status, data: res.data?.data ?? res.data }
+}
+
+export async function listProductionBatchQcResults(companyId, workOrderId, batchId, params = {}) {
+    const query = pickAllowedParams(params, ['page', 'per_page'])
+    const res = await api.get(
+        workOrderOpPath(companyId, workOrderId, `production-batches/${batchId}/qc-results`),
+        { params: query },
+    )
+    return normalizePaginatedResponse(res.data, Number(query.page ?? 1), Number(query.per_page ?? 25))
+}
+
+export async function createProductionBatchQcResult(companyId, workOrderId, batchId, payload) {
+    const res = await api.post(
+        workOrderOpPath(companyId, workOrderId, `production-batches/${batchId}/qc-results`),
+        payload,
+    )
+    return { status: res.status, data: res.data?.data ?? res.data }
+}
+
+export async function listProductionBatchPutaways(companyId, workOrderId, batchId, params = {}) {
+    const query = pickAllowedParams(params, ['page', 'per_page'])
+    const res = await api.get(
+        workOrderOpPath(companyId, workOrderId, `production-batches/${batchId}/putaways`),
+        { params: query },
+    )
+    return normalizePaginatedResponse(res.data, Number(query.page ?? 1), Number(query.per_page ?? 25))
+}
+
+export async function createProductionBatchPutaway(companyId, workOrderId, batchId, payload) {
+    const res = await api.post(
+        workOrderOpPath(companyId, workOrderId, `production-batches/${batchId}/putaways`),
+        payload,
+    )
+    return { status: res.status, data: res.data?.data ?? res.data }
+}
+
+export async function listWorkOrderProductionReversals(companyId, workOrderId, params = {}) {
+    const query = pickAllowedParams(params, ['page', 'per_page'])
+    const res = await api.get(workOrderOpPath(companyId, workOrderId, 'production-reversals'), { params: query })
+    return normalizePaginatedResponse(res.data, Number(query.page ?? 1), Number(query.per_page ?? 25))
+}
+
+export async function createWorkOrderProductionReversal(companyId, workOrderId, payload) {
+    const res = await api.post(workOrderOpPath(companyId, workOrderId, 'production-reversals'), payload)
+    return { status: res.status, data: res.data?.data ?? res.data }
+}
+
+export async function closeManufacturingWorkOrder(companyId, workOrderId, payload) {
+    const res = await api.post(workOrderOpPath(companyId, workOrderId, 'close'), payload)
+    return { status: res.status, data: res.data?.data ?? res.data }
+}
+
+export async function reopenManufacturingWorkOrder(companyId, workOrderId, payload) {
+    const res = await api.post(workOrderOpPath(companyId, workOrderId, 'reopen'), payload)
+    return { status: res.status, data: res.data?.data ?? res.data }
+}
+
+export async function listWorkOrderClosureEvents(companyId, workOrderId, params = {}) {
+    const query = pickAllowedParams(params, ['page', 'per_page'])
+    const res = await api.get(workOrderOpPath(companyId, workOrderId, 'closure-events'), { params: query })
+    return normalizePaginatedResponse(res.data, Number(query.page ?? 1), Number(query.per_page ?? 25))
+}
+
 // --- Catalog Lookup Helpers ---
 
 export async function listCatalogStockItems(companyId, params = {}) {
@@ -210,13 +325,18 @@ export async function listCatalogStockItems(companyId, params = {}) {
     )
     catalog.data = catalog.data.map((row) => ({
         ...row,
-        stock_unit: row.unit,
-        stock_unit_id: row.unit?.id,
+        stock_unit: row.unit ?? row.stock_unit,
+        stock_unit_id: row.unit?.id ?? row.stock_unit_id,
     }))
     return catalog
 }
 
 export async function listCatalogWarehouses(companyId) {
     const rows = await listWarehouses(companyId)
+    return Array.isArray(rows) ? rows : []
+}
+
+export async function listCatalogWarehouseLocations(companyId, warehouseId) {
+    const rows = await listWarehouseLocations(companyId, warehouseId)
     return Array.isArray(rows) ? rows : []
 }

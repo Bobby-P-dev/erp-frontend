@@ -178,6 +178,11 @@ async function openDetail(workOrderIdOrEvent) {
     }
 }
 
+function closeDetailModal() {
+    detailSeq++
+    detailOpen.value = false
+}
+
 function openCreateModal() {
     detailSeq++
     editingWorkOrder.value = null
@@ -222,6 +227,17 @@ async function handleConflictReload(workOrderId) {
     const cid = parsePositiveSafeId(companyId.value)
     formOpen.value = false
     await openDetail(workOrderId)
+    if (!isSameContext(reqUserId, cid, reqEpoch)) return
+    await fetchWorkOrders(filters.value.page)
+}
+
+async function handleOperationalReload(event = {}) {
+    const reqEpoch = contextEpoch
+    const reqUserId = parsePositiveSafeId(userId.value)
+    const cid = parsePositiveSafeId(event?.companyId ?? companyId.value)
+    const wid = parsePositiveSafeId(event?.workOrderId ?? detailWorkOrder.value?.id)
+    if (!isSameContext(reqUserId, cid, reqEpoch) || !wid) return
+    await openDetail({ workOrderId: wid, companyId: cid })
     if (!isSameContext(reqUserId, cid, reqEpoch)) return
     await fetchWorkOrders(filters.value.page)
 }
@@ -302,6 +318,29 @@ watch(companyId, (nextCid, prevCid) => {
     formOpen.value = false
     editingWorkOrder.value = null
     filters.value = { status: '', warehouse_id: '', product_stock_item_id: '', per_page: 25, page: 1 }
+    bindPendingSync()
+    fetchFilterOptions()
+    fetchWorkOrders(1)
+})
+
+watch(userId, (nextUid, prevUid) => {
+    if (String(nextUid ?? '') === String(prevUid ?? '')) return
+    contextEpoch++
+    listSeq++
+    detailSeq++
+    lookupSeq++
+    pendingReplayError.value = ''
+    detailOpen.value = false
+    detailWorkOrder.value = null
+    formOpen.value = false
+    editingWorkOrder.value = null
+    filters.value = { status: '', warehouse_id: '', product_stock_item_id: '', per_page: 25, page: 1 }
+    const targetCid = ownCompanyId.value || (isSuperAdmin.value ? companies.value[0]?.id : '') || ''
+    const nextCidStr = targetCid ? String(targetCid) : ''
+    if (nextCidStr !== String(companyId.value)) {
+        companyId.value = nextCidStr
+        return
+    }
     bindPendingSync()
     fetchFilterOptions()
     fetchWorkOrders(1)
@@ -414,6 +453,7 @@ onBeforeUnmount(() => {
                     <option value="">Semua Status</option>
                     <option value="draft">Draft</option>
                     <option value="released">Dirilis</option>
+                    <option value="closed">Ditutup</option>
                     <option value="cancelled">Dibatalkan</option>
                 </select>
             </div>
@@ -567,12 +607,15 @@ onBeforeUnmount(() => {
         <WorkOrderDetailModal
             :open="detailOpen"
             :company-id="companyId"
+            :user-id="userId"
+            :auth-store="authStore"
             :work-order="detailWorkOrder"
             :can-view-boms="canViewBoms"
-            @close="detailOpen = false"
+            @close="closeDetailModal"
             @edit="openEditModal"
             @updated="handleDetailUpdated"
             @reload="openDetail"
+            @operational-reload="handleOperationalReload"
             @scope-lost="handleScopeLost"
         />
     </section>

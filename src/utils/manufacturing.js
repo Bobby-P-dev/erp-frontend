@@ -16,6 +16,7 @@ export const BOM_STATUS_META = {
 export const WO_STATUS_META = {
     draft: { label: 'Draft', badgeClass: 'bg-slate-100 text-slate-700 border-slate-200' },
     released: { label: 'Dirilis', badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+    closed: { label: 'Ditutup', badgeClass: 'bg-blue-50 text-blue-700 border-blue-200' },
     cancelled: { label: 'Dibatalkan', badgeClass: 'bg-rose-50 text-rose-700 border-rose-200' },
 }
 
