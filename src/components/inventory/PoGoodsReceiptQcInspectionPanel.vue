@@ -541,7 +541,7 @@ function handleReloadLocationsAndDetail() {
                             :value="lineInputs[line.id]?.quantity_passed ?? ''"
                             type="text"
                             inputmode="decimal"
-                            :placeholder="`0 (maks ${line.quantity_remaining})`"
+                            :placeholder="`0 (maks ${formatDetailQuantity(line.quantity_remaining)})`"
                             :disabled="submitting || Boolean(pendingSnapshot)"
                             class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-right font-mono text-sm text-slate-900 focus:border-[#014BAA] focus:outline-none disabled:bg-slate-100"
                             @input="updateLineField(line.id, 'quantity_passed', $event.target.value)"

@@ -6,6 +6,7 @@ import { getPendingHandoverItems, createBulkGoodsHandover } from '../../services
 import { searchUsers } from '../../services/userServices.js'
 import { uploadFile } from '../../services/fileServices.js'
 import { generateGoodsHandoverPdf } from '../../utils/pdf/goodsHandoverPdfGenerator.js'
+import { formatStockQuantity } from '../../utils/stockQuantity.js'
 import { showLoading, showSuccess, showError, showConfirm } from '../../utils/swal.js'
 import { useAuthStore } from '../../stores/auth.js'
 import {
@@ -529,7 +530,7 @@ const close = () => {
                                 <!-- Sisa di Gudang -->
                                 <td class="px-3 py-2.5 text-right">
                                     <span class="font-mono font-bold text-slate-700">
-                                        {{ item.remaining_handover_quantity }}
+                                        {{ formatStockQuantity(item.remaining_handover_quantity) }}
                                     </span>
                                     <span class="text-slate-500 ml-1 text-[11px]">
                                         {{ item.unit?.code || item.unit?.name || 'Unit' }}

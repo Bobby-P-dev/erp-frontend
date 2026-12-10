@@ -10,8 +10,10 @@ import {
     canLookupInventoryCatalog,
 } from '../../../services/manufacturingServices.js'
 import { extractApiError } from '../../../services/stockInventoryServices.js'
+import { formatStockQuantity } from '../../../utils/stockQuantity.js'
 import {
     generateUuidV4,
+    formatEditableDecimal,
     validateWorkOrderForm,
     buildWorkOrderCreatePayload,
     buildWorkOrderUpdatePayload,
@@ -122,7 +124,7 @@ function formatBomOption(bom) {
     const code = bom.product_stock_item?.item?.code || `#${bom.product_stock_item_id}`
     const name = bom.product_stock_item?.item?.name || 'Produk'
     const unit = bom.product_unit?.code || ''
-    return `${code} — ${name} · Rev #${bom.revision} (Dasar ${bom.base_output_quantity} ${unit})`
+    return `${code} — ${name} · Rev #${bom.revision} (Dasar ${formatStockQuantity(bom.base_output_quantity, unit)})`
 }
 
 async function fetchActiveBoms(page = 1, append = false) {
@@ -227,7 +229,7 @@ function hydrateForm() {
         form.value = {
             bom_id: String(props.editingWorkOrder.bom_id ?? ''),
             warehouse_id: String(props.editingWorkOrder.warehouse_id ?? ''),
-            target_quantity: String(props.editingWorkOrder.target_quantity ?? ''),
+            target_quantity: formatEditableDecimal(props.editingWorkOrder.target_quantity),
             note: props.editingWorkOrder.note ?? '',
         }
     } else {
@@ -622,12 +624,12 @@ async function handleSubmit() {
                     <p v-if="fieldErrors.bom_id" class="mt-1 text-xs text-rose-600">{{ fieldErrors.bom_id }}</p>
                 </div>
 
-                <div v-if="selectedBom" class="rounded-xl border border-blue-100 bg-blue-50/60 p-3 text-xs text-blue-900">
+                <div v-if="selectedBom" class="rounded-xl border border-blue-100 bg-blue-50/60 p-3 text-xs text-blue-900" data-testid="wo-selected-bom-summary">
                     <p class="font-medium">
                         Produk: {{ selectedBom.product_stock_item?.item?.code }} — {{ selectedBom.product_stock_item?.item?.name }}
                     </p>
-                    <p class="mt-0.5 text-blue-800">
-                        Kuantitas dasar BOM: {{ selectedBom.base_output_quantity }} {{ selectedBom.product_unit?.code }} · Satuan: {{ selectedBom.product_stock_item?.allows_fraction ? 'Desimal (4 angka)' : 'Bilangan bulat' }}
+                    <p class="mt-0.5 text-blue-800" data-testid="wo-selected-bom-base-qty">
+                        Kuantitas dasar BOM: {{ formatStockQuantity(selectedBom.base_output_quantity, selectedBom.product_unit?.code || '') }} · Satuan: {{ selectedBom.product_stock_item?.allows_fraction ? 'Desimal (4 angka)' : 'Bilangan bulat' }}
                     </p>
                 </div>
 
@@ -657,7 +659,7 @@ async function handleSubmit() {
                             v-model="form.target_quantity"
                             type="text"
                             inputmode="decimal"
-                            placeholder="Contoh: 25.0000"
+                            :placeholder="selectedBom?.product_stock_item?.allows_fraction ? 'Contoh: 25 atau 12,5' : 'Contoh: 25'"
                             class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-blue-600 focus:outline-none"
                             data-testid="wo-target-input"
                         />

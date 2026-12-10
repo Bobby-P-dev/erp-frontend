@@ -1060,7 +1060,7 @@ async function handleSubmit() {
                                             v-model="detail.quantity_accepted"
                                             type="text"
                                             inputmode="decimal"
-                                            placeholder="0.0000"
+                                            placeholder="0"
                                             :disabled="submitting || Boolean(pendingSnapshot)"
                                             class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-right font-mono text-sm text-slate-900 focus:border-[#014BAA] focus:outline-none disabled:bg-slate-100"
                                         />
@@ -1074,7 +1074,7 @@ async function handleSubmit() {
                                             v-model="detail.quantity_rejected"
                                             type="text"
                                             inputmode="decimal"
-                                            placeholder="0.0000"
+                                            placeholder="0"
                                             :disabled="submitting || Boolean(pendingSnapshot)"
                                             class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-right font-mono text-sm text-slate-900 focus:border-[#014BAA] focus:outline-none disabled:bg-slate-100"
                                         />

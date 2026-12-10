@@ -37,6 +37,7 @@ import {
     reopenManufacturingWorkOrder,
 } from '../../../services/manufacturingServices.js'
 import { extractApiError } from '../../../services/stockInventoryServices.js'
+import { formatStockQuantity } from '../../../utils/stockQuantity.js'
 import {
     parsePositiveSafeId,
     isUnknownManufacturingOutcome,
@@ -63,6 +64,7 @@ const props = defineProps({
     userId: { type: [Number, String], default: null },
     authStore: { type: Object, required: true },
     workOrder: { type: Object, required: true },
+    activeDetailTab: { type: String, default: 'summary' },
 })
 
 const emit = defineEmits(['refresh-wo', 'scope-lost'])
@@ -70,6 +72,15 @@ const emit = defineEmits(['refresh-wo', 'scope-lost'])
 const capabilities = computed(() => resolveWorkOrderCapabilities(props.workOrder))
 const canAccessLedger = computed(() => canLookupInventoryCatalog(props.authStore))
 const closeBlockers = computed(() => getWorkOrderCloseBlockers(props.workOrder))
+
+const showQcSummary = computed(() =>
+    isPositiveDecimal4(props.workOrder?.quantity_pending_qc)
+    || isPositiveDecimal4(props.workOrder?.quantity_passed_pending_putaway)
+    || isPositiveDecimal4(props.workOrder?.quantity_failed)
+    || capabilities.value.canInspectProduction
+    || capabilities.value.canPutawayProduction
+    || (historyState.value.production_batches?.data || []).some((b) => b.qc_required)
+)
 
 const hasAnyLocationDependentAction = computed(() =>
     capabilities.value.canIssueMaterials
@@ -310,6 +321,50 @@ function selectHistoryTab(tabId) {
     }
 }
 
+async function ensureProductionBatchesLoaded() {
+    if (!historyState.value.production_batches.loaded && !historyState.value.production_batches.loading) {
+        await loadHistoryTab('production_batches', 1)
+    }
+}
+
+async function openQuickBatchAction(actionType) {
+    await ensureProductionBatchesLoaded()
+    const batches = historyState.value.production_batches.data || []
+    const eligible = batches.filter((b) => {
+        if (!b.qc_required || b.is_reversed) return false
+        if (actionType === 'qc_result') return isPositiveDecimal4(b.quantity_pending_qc)
+        if (actionType === 'putaway') return isPositiveDecimal4(b.quantity_passed_pending_putaway)
+        return false
+    })
+    if (eligible.length === 1) {
+        openActionModal(actionType, { batch: eligible[0] })
+    }
+}
+
+function handleHistoryTabKeydown(event, idx) {
+    let nextIdx = null
+    if (event.key === 'ArrowRight') nextIdx = (idx + 1) % HISTORY_TABS.length
+    else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + HISTORY_TABS.length) % HISTORY_TABS.length
+    else if (event.key === 'Home') nextIdx = 0
+    else if (event.key === 'End') nextIdx = HISTORY_TABS.length - 1
+    if (nextIdx === null) return
+    event.preventDefault()
+    const nextTab = HISTORY_TABS[nextIdx]
+    selectHistoryTab(nextTab.id)
+    const btn = event.currentTarget?.parentElement?.querySelector(`[data-testid="wo-history-tab-${nextTab.id}"]`)
+    btn?.focus()
+}
+
+watch(
+    () => props.activeDetailTab,
+    (tab) => {
+        if (tab === 'production') {
+            ensureProductionBatchesLoaded()
+        }
+    },
+    { immediate: true }
+)
+
 async function loadBatchSubHistory(batchId, kind, page = 1) {
     const cid = parsePositiveSafeId(props.companyId)
     const wid = parsePositiveSafeId(props.workOrder?.id)
@@ -513,11 +568,18 @@ function ledgerLinkLocation(sourceType, postingId) {
         query,
     }
 }
+
+defineExpose({
+    openActionModal,
+    openQuickBatchAction,
+    ensureProductionBatchesLoaded,
+    selectHistoryTab,
+})
 </script>
 
 <template>
-    <div class="space-y-4 border-t border-slate-200 pt-4" data-testid="wo-operations-panel">
-        <!-- Pending Operational Recovery Banners (NO Abaikan button) -->
+    <div class="space-y-4" data-testid="wo-operations-panel">
+        <!-- Pending Operational Recovery Banners (always visible across ALL tabs, NO Abaikan button) -->
         <div
             v-for="rec in pendingOperations"
             :key="rec.key"
@@ -530,7 +592,7 @@ function ledgerLinkLocation(sourceType, postingId) {
                     <p class="font-semibold">
                         Pengiriman {{ PRODUCTION_ACTION_LABELS[rec.actionType] || rec.actionType }} Belum Terkonfirmasi
                     </p>
-                    <p class="mt-0.5">
+                    <p class="mt-0.5 break-all">
                         UUID: <code>{{ rec.clientRequestId }}</code>
                         · Versi beku: <code>v{{ rec.payload?.expected_version }}</code>
                         <span v-if="rec.summary"> · {{ rec.summary }}</span>
@@ -557,7 +619,7 @@ function ledgerLinkLocation(sourceType, postingId) {
             </div>
         </div>
 
-        <!-- Location lookup 403 / error status notice -->
+        <!-- Location lookup 403 / error status notice (always visible across ALL tabs when relevant) -->
         <div
             v-if="locationLookupError && hasAnyLocationDependentAction"
             class="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
@@ -569,92 +631,375 @@ function ledgerLinkLocation(sourceType, postingId) {
             </span>
         </div>
 
-        <!-- Action Toolbar driven strictly by can_* flags -->
-        <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-                <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-600">Operasional & Histori Produksi</h3>
-                <p v-if="workOrder.status === 'released' && closeBlockers.length > 0 && capabilities.canClose" class="mt-0.5 text-[11px] text-amber-700" data-testid="wo-close-blocker-summary">
-                    Belum siap ditutup: {{ closeBlockers[0] }}
-                </p>
+        <slot />
+
+        <!-- TAB: PRODUKSI & QC -->
+        <div
+            v-if="activeDetailTab === 'production'"
+            id="wo-tabpanel-production"
+            role="tabpanel"
+            aria-labelledby="wo-tab-btn-production"
+            class="space-y-4"
+            data-testid="wo-panel-production"
+        >
+            <!-- Output & QC Progress Cards -->
+            <div class="rounded-xl border border-slate-200 bg-white p-4" data-testid="wo-output-progress">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-600">Progres Output &amp; QC</h3>
+                    <span class="text-[11px] text-slate-500">
+                        Masuk Barang Jadi menampilkan progres produksi WO; saldo stok terkini mengikuti ledger.
+                    </span>
+                </div>
+                <div class="mt-3 grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-3">
+                    <div class="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
+                        <p class="text-[11px] text-slate-500">Diproduksi</p>
+                        <p class="mt-0.5 font-semibold tabular-nums text-slate-900" data-testid="wo-progress-produced">
+                            {{ formatStockQuantity(workOrder.quantity_produced ?? '0', workOrder.product_unit_code || '') }}
+                        </p>
+                    </div>
+                    <div class="rounded-lg border border-emerald-100 bg-emerald-50/50 p-2.5">
+                        <p class="text-[11px] text-emerald-700">Masuk Barang Jadi (Progres)</p>
+                        <p class="mt-0.5 font-semibold tabular-nums text-emerald-900" data-testid="wo-progress-finished-goods">
+                            {{ formatStockQuantity(workOrder.quantity_finished_goods ?? '0', workOrder.product_unit_code || '') }}
+                        </p>
+                    </div>
+                    <div class="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
+                        <p class="text-[11px] text-slate-500">Sisa Target</p>
+                        <p class="mt-0.5 font-semibold tabular-nums text-slate-900" data-testid="wo-progress-remaining">
+                            {{ formatStockQuantity(workOrder.quantity_remaining_to_produce ?? workOrder.target_quantity, workOrder.product_unit_code || '') }}
+                        </p>
+                    </div>
+                    <template v-if="showQcSummary">
+                        <div class="rounded-lg border border-indigo-100 bg-indigo-50/50 p-2.5">
+                            <p class="text-[11px] text-indigo-700">Menunggu Inspeksi QC</p>
+                            <p class="mt-0.5 font-semibold tabular-nums text-indigo-900" data-testid="wo-progress-pending-qc">
+                                {{ formatStockQuantity(workOrder.quantity_pending_qc ?? '0', workOrder.product_unit_code || '') }}
+                            </p>
+                        </div>
+                        <div class="rounded-lg border border-amber-100 bg-amber-50/50 p-2.5">
+                            <p class="text-[11px] text-amber-800">Lulus Tunggu Putaway</p>
+                            <p class="mt-0.5 font-semibold tabular-nums text-amber-900" data-testid="wo-progress-pending-putaway">
+                                {{ formatStockQuantity(workOrder.quantity_passed_pending_putaway ?? '0', workOrder.product_unit_code || '') }}
+                            </p>
+                        </div>
+                        <div class="rounded-lg border border-rose-100 bg-rose-50/50 p-2.5">
+                            <p class="text-[11px] text-rose-700">Gagal di Karantina</p>
+                            <p class="mt-0.5 font-semibold tabular-nums text-rose-900" data-testid="wo-progress-failed">
+                                {{ formatStockQuantity(workOrder.quantity_failed ?? '0', workOrder.product_unit_code || '') }}
+                            </p>
+                        </div>
+                    </template>
+                </div>
             </div>
-            <div class="flex flex-wrap gap-2" data-testid="wo-op-action-toolbar">
-                <button
-                    v-if="capabilities.canIssueMaterials"
-                    type="button"
-                    class="inline-flex items-center gap-1.5 rounded-lg bg-[#014BAA] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#013C89]"
-                    data-testid="wo-op-open-issue-btn"
-                    @click="openActionModal('material_issue')"
-                >
-                    <PackagePlus class="size-3.5" /> Keluarkan Bahan
-                </button>
-                <button
-                    v-if="capabilities.canPostProductionBatches"
-                    type="button"
-                    class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800"
-                    data-testid="wo-op-open-batch-btn"
-                    @click="openActionModal('production_batch')"
-                >
-                    <Factory class="size-3.5" /> Catat Batch Produksi
-                </button>
-                <button
-                    v-if="capabilities.canReturnMaterials"
-                    type="button"
-                    class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                    data-testid="wo-op-open-return-btn"
-                    @click="openActionModal('material_return')"
-                >
-                    <Undo2 class="size-3.5" /> Kembalikan Bahan WIP
-                </button>
-                <button
-                    v-if="capabilities.canClose"
-                    type="button"
-                    class="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100"
-                    data-testid="wo-op-open-close-btn"
-                    @click="openActionModal('close')"
-                >
-                    <Lock class="size-3.5" /> Tutup WO
-                </button>
-                <button
-                    v-if="capabilities.canReopen"
-                    type="button"
-                    class="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
-                    data-testid="wo-op-open-reopen-btn"
-                    @click="openActionModal('reopen')"
-                >
-                    <Unlock class="size-3.5" /> Buka Kembali WO
-                </button>
+
+            <!-- Batches Section -->
+            <div class="space-y-3" data-testid="wo-production-batches-section">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                        Batch Produksi
+                        <span v-if="historyState.production_batches.loaded" class="font-normal text-slate-500">({{ historyState.production_batches.meta.total }})</span>
+                    </h3>
+                    <button
+                        type="button"
+                        class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                        :disabled="historyState.production_batches.loading"
+                        @click="loadHistoryTab('production_batches', historyState.production_batches.meta.current_page)"
+                    >
+                        <RefreshCw class="size-3" /> Muat Ulang
+                    </button>
+                </div>
+
+                <div v-if="historyState.production_batches.loading" class="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-500">
+                    Memuat batch produksi...
+                </div>
+                <div v-else-if="historyState.production_batches.error" class="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+                    {{ historyState.production_batches.error }}
+                </div>
+                <div v-else-if="historyState.production_batches.data.length === 0" class="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-500">
+                    Belum ada batch produksi yang dicatat pada Work Order ini.
+                </div>
+                <div v-else class="space-y-3">
+                    <div
+                        v-for="batch in historyState.production_batches.data"
+                        :key="batch.id"
+                        class="rounded-xl border border-slate-200 bg-white p-3.5 text-xs"
+                        :data-testid="`wo-batch-card-${batch.id}`"
+                    >
+                        <div class="flex flex-wrap items-start justify-between gap-2">
+                            <div class="min-w-0">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <span class="font-semibold text-slate-900">Batch #{{ batch.id }} — Output {{ formatStockQuantity(batch.output_quantity, batch.product_unit_code || '') }}</span>
+                                    <span
+                                        :class="batch.qc_required ? 'border-indigo-200 bg-indigo-50 text-indigo-800' : 'border-emerald-200 bg-emerald-50 text-emerald-800'"
+                                        class="rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                                        :data-testid="`wo-batch-qc-mode-${batch.id}`"
+                                    >
+                                        {{ batch.qc_required ? 'Jalur QC (Snapshot)' : 'Jalur Langsung FG (Snapshot)' }}
+                                    </span>
+                                    <span
+                                        v-if="batch.is_reversed"
+                                        class="rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700"
+                                        :data-testid="`wo-batch-reversed-badge-${batch.id}`"
+                                    >
+                                        Dibalik ({{ formatDateTime(batch.reversed_at) }})
+                                    </span>
+                                </div>
+                                <p class="mt-0.5 text-slate-600">
+                                    Tujuan:
+                                    <span v-if="batch.qc_required">QC {{ batch.qc_location?.code || `#${batch.qc_location_id}` }}</span>
+                                    <span v-else>Barang Jadi {{ batch.finished_goods_location?.code || `#${batch.finished_goods_location_id}` }}</span>
+                                    · Oleh {{ batch.posted_by_user?.name || '-' }} · {{ formatDateTime(batch.posted_at) }}
+                                </p>
+                                <p class="mt-0.5 text-slate-500">
+                                    Posting Ledger:
+                                    <RouterLink
+                                        v-if="canAccessLedger && batch.stock_posting_id"
+                                        :to="ledgerLinkLocation(PRODUCTION_LEDGER_SOURCE_TYPES.production_batch, batch.stock_posting_id)"
+                                        class="inline-flex items-center gap-0.5 font-medium text-blue-700 hover:underline"
+                                    >
+                                        #{{ batch.stock_posting_id }} <ExternalLink class="size-3" />
+                                    </RouterLink>
+                                    <span v-else>#{{ batch.stock_posting_id || '-' }}</span>
+                                    <span v-if="batch.note"> · Catatan: {{ batch.note }}</span>
+                                </p>
+                            </div>
+
+                            <div class="flex flex-wrap gap-1.5">
+                                <button
+                                    v-if="capabilities.canInspectProduction && batch.qc_required && !batch.is_reversed && isPositiveDecimal4(batch.quantity_pending_qc)"
+                                    type="button"
+                                    class="inline-flex items-center gap-1 rounded-lg bg-indigo-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-800"
+                                    :data-testid="`wo-batch-inspect-btn-${batch.id}`"
+                                    @click="openActionModal('qc_result', { batch })"
+                                >
+                                    <ShieldCheck class="size-3" /> Inspeksi QC
+                                </button>
+                                <button
+                                    v-if="capabilities.canPutawayProduction && batch.qc_required && !batch.is_reversed && isPositiveDecimal4(batch.quantity_passed_pending_putaway)"
+                                    type="button"
+                                    class="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800"
+                                    :data-testid="`wo-batch-putaway-btn-${batch.id}`"
+                                    @click="openActionModal('putaway', { batch })"
+                                >
+                                    <ArrowRightLeft class="size-3" /> Putaway Lulus QC
+                                </button>
+                                <button
+                                    v-if="capabilities.canReverseProduction && !batch.is_reversed"
+                                    type="button"
+                                    class="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+                                    :data-testid="`wo-reverse-batch-btn-${batch.id}`"
+                                    @click="openActionModal('production_reversal', { reversalTarget: { sourceType: 'production_batch', sourceId: batch.id, label: `Batch #${batch.id} (${formatStockQuantity(batch.output_quantity, batch.product_unit_code || '')})` } })"
+                                >
+                                    <RotateCcw class="size-3" /> Balik Batch
+                                </button>
+                                <button
+                                    v-if="batch.qc_required"
+                                    type="button"
+                                    class="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                                    :data-testid="`wo-batch-toggle-qc-history-${batch.id}`"
+                                    @click="toggleBatchSubHistory(batch.id)"
+                                >
+                                    <ChevronUp v-if="expandedBatchIds[batch.id]" class="size-3" />
+                                    <ChevronDown v-else class="size-3" />
+                                    Histori QC &amp; Putaway
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Batch Output Progress Strip (shows QC details when batch uses QC or has non-zero QC metrics) -->
+                        <div
+                            v-if="batch.qc_required || isPositiveDecimal4(batch.quantity_pending_qc) || isPositiveDecimal4(batch.quantity_passed_pending_putaway) || isPositiveDecimal4(batch.quantity_failed)"
+                            class="mt-2 grid grid-cols-2 gap-2 rounded-lg bg-slate-50 p-2 text-[11px] sm:grid-cols-4"
+                        >
+                            <div>
+                                <span class="text-slate-500">Menunggu QC:</span>
+                                <span class="ml-1 font-semibold tabular-nums" :data-testid="`wo-batch-pending-qc-${batch.id}`">{{ formatStockQuantity(batch.quantity_pending_qc) }}</span>
+                            </div>
+                            <div>
+                                <span class="text-slate-500">Lulus Tunggu Putaway:</span>
+                                <span class="ml-1 font-semibold tabular-nums" :data-testid="`wo-batch-pending-putaway-${batch.id}`">{{ formatStockQuantity(batch.quantity_passed_pending_putaway) }}</span>
+                            </div>
+                            <div>
+                                <span class="text-slate-500">Masuk FG (Progres):</span>
+                                <span class="ml-1 font-semibold tabular-nums text-emerald-700" :data-testid="`wo-batch-fg-${batch.id}`">{{ formatStockQuantity(batch.quantity_finished_goods) }}</span>
+                            </div>
+                            <div>
+                                <span class="text-slate-500">Gagal Karantina:</span>
+                                <span class="ml-1 font-semibold tabular-nums text-rose-700" :data-testid="`wo-batch-failed-${batch.id}`">{{ formatStockQuantity(batch.quantity_failed) }}</span>
+                            </div>
+                        </div>
+
+                        <!-- Consumed Allocation Lines (responsive without horizontal scroll) -->
+                        <div class="mt-2 divide-y divide-slate-100 rounded-lg border border-slate-100">
+                            <div
+                                v-for="line in batch.lines || []"
+                                :key="line.id"
+                                class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+                            >
+                                <div class="min-w-0">
+                                    <span class="font-medium text-slate-800">{{ line.item_code }} — {{ line.item_name }}</span>
+                                    <span class="ml-1.5 text-[11px] text-slate-500">Alokasi #{{ line.material_issue_line_id }} · WIP {{ line.wip_location?.code || '-' }}</span>
+                                </div>
+                                <span class="font-semibold tabular-nums text-slate-900">{{ formatStockQuantity(line.quantity, line.unit_code || '') }}</span>
+                            </div>
+                        </div>
+
+                        <!-- Expanded Batch QC Results & Putaways Sub-Histories -->
+                        <div v-if="expandedBatchIds[batch.id]" class="mt-3 space-y-3 border-t border-slate-200 pt-3" :data-testid="`wo-batch-subhistory-${batch.id}`">
+                            <div>
+                                <p class="font-semibold text-slate-700">Histori Inspeksi QC (Batch #{{ batch.id }})</p>
+                                <p v-if="batchSubHistory[batch.id]?.qc?.loading" class="mt-1 text-slate-500">Memuat hasil QC...</p>
+                                <p v-else-if="batchSubHistory[batch.id]?.qc?.error" class="mt-1 text-rose-700">{{ batchSubHistory[batch.id].qc.error }}</p>
+                                <p v-else-if="(batchSubHistory[batch.id]?.qc?.data || []).length === 0" class="mt-1 text-slate-500">Belum ada hasil inspeksi QC pada batch ini.</p>
+                                <div v-else class="mt-1.5 space-y-1.5">
+                                    <div
+                                        v-for="qc in batchSubHistory[batch.id].qc.data"
+                                        :key="qc.id"
+                                        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5"
+                                        :data-testid="`wo-qc-row-${qc.id}`"
+                                    >
+                                        <div>
+                                            <span class="font-semibold text-slate-900">QC #{{ qc.id }}</span>
+                                            · Lulus <strong>{{ formatStockQuantity(qc.passed_quantity) }}</strong>, Gagal <strong>{{ formatStockQuantity(qc.failed_quantity, qc.unit_code || '') }}</strong>
+                                            (Sisa Putaway: {{ formatStockQuantity(qc.passed_pending_putaway_quantity) }})
+                                            <span v-if="qc.quarantine_location"> · Karantina {{ qc.quarantine_location.code }}</span>
+                                            <span v-if="qc.is_reversed" class="ml-1 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-medium text-rose-700">Dibalik</span>
+                                            <div class="text-[11px] text-slate-500">
+                                                Oleh {{ qc.posted_by_user?.name || '-' }} · {{ formatDateTime(qc.posted_at) }}
+                                                <span v-if="qc.stock_posting_id">
+                                                    · Posting:
+                                                    <RouterLink
+                                                        v-if="canAccessLedger"
+                                                        :to="ledgerLinkLocation(PRODUCTION_LEDGER_SOURCE_TYPES.qc_result, qc.stock_posting_id)"
+                                                        class="text-blue-700 hover:underline"
+                                                    >
+                                                        #{{ qc.stock_posting_id }}
+                                                    </RouterLink>
+                                                    <span v-else>#{{ qc.stock_posting_id }}</span>
+                                                </span>
+                                            </div>
+                                        </div>
+                                        <button
+                                            v-if="capabilities.canReverseProduction && !qc.is_reversed"
+                                            type="button"
+                                            class="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+                                            :data-testid="`wo-reverse-qc-btn-${qc.id}`"
+                                            @click="openActionModal('production_reversal', { reversalTarget: { sourceType: 'qc_result', sourceId: qc.id, label: `Hasil QC #${qc.id} pada Batch #${batch.id}` } })"
+                                        >
+                                            <RotateCcw class="size-3" /> Balik QC
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div>
+                                <p class="font-semibold text-slate-700">Histori Putaway Barang Jadi (Batch #{{ batch.id }})</p>
+                                <p v-if="batchSubHistory[batch.id]?.putaways?.loading" class="mt-1 text-slate-500">Memuat putaway...</p>
+                                <p v-else-if="batchSubHistory[batch.id]?.putaways?.error" class="mt-1 text-rose-700">{{ batchSubHistory[batch.id].putaways.error }}</p>
+                                <p v-else-if="(batchSubHistory[batch.id]?.putaways?.data || []).length === 0" class="mt-1 text-slate-500">Belum ada putaway pada batch ini.</p>
+                                <div v-else class="mt-1.5 space-y-1.5">
+                                    <div
+                                        v-for="pw in batchSubHistory[batch.id].putaways.data"
+                                        :key="pw.id"
+                                        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5"
+                                        :data-testid="`wo-putaway-row-${pw.id}`"
+                                    >
+                                        <div>
+                                            <span class="font-semibold text-slate-900">Putaway #{{ pw.id }}</span>
+                                            · {{ formatStockQuantity(pw.quantity, pw.unit_code || '') }} (QC #{{ pw.qc_result_id }})
+                                            → FG {{ pw.finished_goods_location?.code || `#${pw.finished_goods_location_id}` }}
+                                            <span v-if="pw.is_reversed" class="ml-1 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-medium text-rose-700">Dibalik</span>
+                                            <div class="text-[11px] text-slate-500">
+                                                Oleh {{ pw.posted_by_user?.name || '-' }} · {{ formatDateTime(pw.posted_at) }}
+                                                · Posting:
+                                                <RouterLink
+                                                    v-if="canAccessLedger && pw.stock_posting_id"
+                                                    :to="ledgerLinkLocation(PRODUCTION_LEDGER_SOURCE_TYPES.putaway, pw.stock_posting_id)"
+                                                    class="text-blue-700 hover:underline"
+                                                >
+                                                    #{{ pw.stock_posting_id }}
+                                                </RouterLink>
+                                                <span v-else>#{{ pw.stock_posting_id || '-' }}</span>
+                                            </div>
+                                        </div>
+                                        <button
+                                            v-if="capabilities.canReverseProduction && !pw.is_reversed"
+                                            type="button"
+                                            class="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+                                            :data-testid="`wo-reverse-putaway-btn-${pw.id}`"
+                                            @click="openActionModal('production_reversal', { reversalTarget: { sourceType: 'putaway', sourceId: pw.id, label: `Putaway #${pw.id} (${formatStockQuantity(pw.quantity, pw.unit_code || '')})` } })"
+                                        >
+                                            <RotateCcw class="size-3" /> Balik Putaway
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div
+                        v-if="historyState.production_batches.loaded && historyState.production_batches.meta.last_page > 1"
+                        class="flex items-center justify-between text-xs text-slate-600"
+                    >
+                        <span>
+                            Halaman {{ historyState.production_batches.meta.current_page }} dari {{ historyState.production_batches.meta.last_page }}
+                            ({{ historyState.production_batches.meta.total }} batch)
+                        </span>
+                        <div class="flex gap-2">
+                            <button
+                                type="button"
+                                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-medium disabled:opacity-40"
+                                :disabled="historyState.production_batches.meta.current_page <= 1 || historyState.production_batches.loading"
+                                @click="loadHistoryTab('production_batches', historyState.production_batches.meta.current_page - 1)"
+                            >
+                                Sebelumnya
+                            </button>
+                            <button
+                                type="button"
+                                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-medium disabled:opacity-40"
+                                :disabled="historyState.production_batches.meta.current_page >= historyState.production_batches.meta.last_page || historyState.production_batches.loading"
+                                @click="loadHistoryTab('production_batches', historyState.production_batches.meta.current_page + 1)"
+                            >
+                                Berikutnya
+                            </button>
+                        </div>
+                    </div>
+                </div>
             </div>
         </div>
 
-        <!-- Lazy-Loaded History Tab Bar -->
-        <div class="flex flex-wrap gap-1.5 border-b border-slate-200 pb-2" role="tablist">
-            <button
-                v-for="tab in HISTORY_TABS"
-                :key="tab.id"
-                type="button"
-                role="tab"
-                :aria-selected="activeHistoryTab === tab.id"
-                :class="[
-                    'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
-                    activeHistoryTab === tab.id
-                        ? 'bg-[#014BAA] text-white'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200',
-                ]"
-                :data-testid="`wo-history-tab-${tab.id}`"
-                @click="selectHistoryTab(tab.id)"
-            >
-                {{ tab.label }}
-                <span v-if="historyState[tab.id].loaded" class="ml-1 opacity-80">({{ historyState[tab.id].meta.total }})</span>
-            </button>
-        </div>
+        <!-- TAB: RIWAYAT (Dokumen Operasi, Pembalikan & Audit Penutupan) -->
+        <div v-else-if="activeDetailTab === 'history'" class="space-y-3" data-testid="wo-history-operations-section">
+            <div class="flex flex-wrap gap-1.5 border-b border-slate-200 pb-2" role="tablist" aria-label="Jenis dokumen histori produksi">
+                <button
+                    v-for="(tab, idx) in HISTORY_TABS"
+                    :key="tab.id"
+                    type="button"
+                    role="tab"
+                    :aria-selected="activeHistoryTab === tab.id"
+                    :tabindex="activeHistoryTab === tab.id || (!activeHistoryTab && idx === 0) ? 0 : -1"
+                    :class="[
+                        'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
+                        activeHistoryTab === tab.id
+                            ? 'bg-[#014BAA] text-white'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200',
+                    ]"
+                    :data-testid="`wo-history-tab-${tab.id}`"
+                    @click="selectHistoryTab(tab.id)"
+                    @keydown="handleHistoryTabKeydown($event, idx)"
+                >
+                    {{ tab.label }}
+                    <span v-if="historyState[tab.id].loaded" class="ml-1 opacity-80">({{ historyState[tab.id].meta.total }})</span>
+                </button>
+            </div>
 
-        <!-- Prompt to open history tab lazily -->
-        <p v-if="!activeHistoryTab" class="text-xs text-slate-500">
-            Pilih salah satu tab histori di atas untuk memuat dokumen pengeluaran, batch produksi/QC, pengembalian, pembalikan, atau event penutupan secara berpaginasi.
-        </p>
+            <!-- Prompt to open history tab lazily -->
+            <p v-if="!activeHistoryTab" class="text-xs text-slate-500">
+                Pilih jenis dokumen di atas untuk memuat histori pengeluaran bahan, batch produksi/QC, pengembalian bahan, pembalikan, atau jejak penutupan secara berpaginasi.
+            </p>
 
-        <!-- Active History Tab Content -->
-        <div v-else class="space-y-3" :data-testid="`wo-history-panel-${activeHistoryTab}`">
+            <!-- Active History Tab Content -->
+            <div v-else class="space-y-3" :data-testid="`wo-history-panel-${activeHistoryTab}`">
             <div v-if="historyState[activeHistoryTab].loading" class="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-500">
                 Memuat histori...
             </div>
@@ -717,25 +1062,21 @@ function ledgerLinkLocation(sourceType, postingId) {
                         </button>
                     </div>
 
-                    <div class="mt-2 overflow-x-auto rounded-lg border border-slate-100">
-                        <table class="min-w-full divide-y divide-slate-100 text-xs">
-                            <thead class="bg-slate-50 text-left text-[11px] font-medium text-slate-500">
-                                <tr>
-                                    <th class="px-2.5 py-1.5">Alokasi ID</th>
-                                    <th class="px-2.5 py-1.5">Bahan</th>
-                                    <th class="px-2.5 py-1.5 text-right">Dikeluarkan</th>
-                                    <th class="px-2.5 py-1.5 text-right">Sisa Alokasi WIP</th>
-                                </tr>
-                            </thead>
-                            <tbody class="divide-y divide-slate-100">
-                                <tr v-for="line in issue.lines || []" :key="line.id">
-                                    <td class="px-2.5 py-1.5 font-mono text-slate-600">#{{ line.id }}</td>
-                                    <td class="px-2.5 py-1.5 text-slate-800">{{ line.item_code }} — {{ line.item_name }}</td>
-                                    <td class="px-2.5 py-1.5 text-right tabular-nums">{{ line.quantity }} {{ line.unit_code }}</td>
-                                    <td class="px-2.5 py-1.5 text-right font-medium tabular-nums">{{ line.wip_quantity_remaining }} {{ line.unit_code }}</td>
-                                </tr>
-                            </tbody>
-                        </table>
+                    <div class="mt-2 divide-y divide-slate-100 rounded-lg border border-slate-100">
+                        <div
+                            v-for="line in issue.lines || []"
+                            :key="line.id"
+                            class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+                        >
+                            <div class="min-w-0">
+                                <span class="font-medium text-slate-800">{{ line.item_code }} — {{ line.item_name }}</span>
+                                <span class="ml-1.5 font-mono text-[11px] text-slate-500">Alokasi #{{ line.id }}</span>
+                            </div>
+                            <div class="flex items-center gap-3 tabular-nums">
+                                <span class="text-slate-600">Keluar: <strong class="text-slate-900">{{ formatStockQuantity(line.quantity, line.unit_code || '') }}</strong></span>
+                                <span class="text-slate-600">Sisa WIP: <strong class="text-blue-800">{{ formatStockQuantity(line.wip_quantity_remaining, line.unit_code || '') }}</strong></span>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -751,7 +1092,7 @@ function ledgerLinkLocation(sourceType, postingId) {
                     <div class="flex flex-wrap items-start justify-between gap-2">
                         <div>
                             <div class="flex flex-wrap items-center gap-2">
-                                <span class="font-semibold text-slate-900">Batch #{{ batch.id }} — Output {{ batch.output_quantity }} {{ batch.product_unit_code }}</span>
+                                <span class="font-semibold text-slate-900">Batch #{{ batch.id }} — Output {{ formatStockQuantity(batch.output_quantity, batch.product_unit_code || '') }}</span>
                                 <span
                                     :class="batch.qc_required ? 'border-indigo-200 bg-indigo-50 text-indigo-800' : 'border-emerald-200 bg-emerald-50 text-emerald-800'"
                                     class="rounded-full border px-2 py-0.5 text-[11px] font-medium"
@@ -811,7 +1152,7 @@ function ledgerLinkLocation(sourceType, postingId) {
                                 type="button"
                                 class="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
                                 :data-testid="`wo-reverse-batch-btn-${batch.id}`"
-                                @click="openActionModal('production_reversal', { reversalTarget: { sourceType: 'production_batch', sourceId: batch.id, label: `Batch #${batch.id} (${batch.output_quantity} ${batch.product_unit_code})` } })"
+                                @click="openActionModal('production_reversal', { reversalTarget: { sourceType: 'production_batch', sourceId: batch.id, label: `Batch #${batch.id} (${formatStockQuantity(batch.output_quantity, batch.product_unit_code || '')})` } })"
                             >
                                 <RotateCcw class="size-3" /> Balik Batch
                             </button>
@@ -833,19 +1174,19 @@ function ledgerLinkLocation(sourceType, postingId) {
                     <div class="mt-2 grid grid-cols-2 gap-2 rounded-lg bg-slate-50 p-2 text-[11px] sm:grid-cols-4">
                         <div>
                             <span class="text-slate-500">Menunggu QC:</span>
-                            <span class="ml-1 font-semibold tabular-nums" :data-testid="`wo-batch-pending-qc-${batch.id}`">{{ batch.quantity_pending_qc }}</span>
+                            <span class="ml-1 font-semibold tabular-nums" :data-testid="`wo-batch-pending-qc-${batch.id}`">{{ formatStockQuantity(batch.quantity_pending_qc) }}</span>
                         </div>
                         <div>
                             <span class="text-slate-500">Lulus Tunggu Putaway:</span>
-                            <span class="ml-1 font-semibold tabular-nums" :data-testid="`wo-batch-pending-putaway-${batch.id}`">{{ batch.quantity_passed_pending_putaway }}</span>
+                            <span class="ml-1 font-semibold tabular-nums" :data-testid="`wo-batch-pending-putaway-${batch.id}`">{{ formatStockQuantity(batch.quantity_passed_pending_putaway) }}</span>
                         </div>
                         <div>
                             <span class="text-slate-500">Masuk FG (Progres):</span>
-                            <span class="ml-1 font-semibold tabular-nums text-emerald-700" :data-testid="`wo-batch-fg-${batch.id}`">{{ batch.quantity_finished_goods }}</span>
+                            <span class="ml-1 font-semibold tabular-nums text-emerald-700" :data-testid="`wo-batch-fg-${batch.id}`">{{ formatStockQuantity(batch.quantity_finished_goods) }}</span>
                         </div>
                         <div>
                             <span class="text-slate-500">Gagal Karantina:</span>
-                            <span class="ml-1 font-semibold tabular-nums text-rose-700" :data-testid="`wo-batch-failed-${batch.id}`">{{ batch.quantity_failed }}</span>
+                            <span class="ml-1 font-semibold tabular-nums text-rose-700" :data-testid="`wo-batch-failed-${batch.id}`">{{ formatStockQuantity(batch.quantity_failed) }}</span>
                         </div>
                     </div>
 
@@ -865,7 +1206,7 @@ function ledgerLinkLocation(sourceType, postingId) {
                                     <td class="px-2.5 py-1 font-mono text-slate-600">#{{ line.material_issue_line_id }}</td>
                                     <td class="px-2.5 py-1 text-slate-800">{{ line.item_code }} — {{ line.item_name }}</td>
                                     <td class="px-2.5 py-1 text-slate-600">{{ line.wip_location?.code || '-' }}</td>
-                                    <td class="px-2.5 py-1 text-right tabular-nums">{{ line.quantity }} {{ line.unit_code }}</td>
+                                    <td class="px-2.5 py-1 text-right tabular-nums">{{ formatStockQuantity(line.quantity, line.unit_code || '') }}</td>
                                 </tr>
                             </tbody>
                         </table>
@@ -888,8 +1229,8 @@ function ledgerLinkLocation(sourceType, postingId) {
                                 >
                                     <div>
                                         <span class="font-semibold text-slate-900">QC #{{ qc.id }}</span>
-                                        · Lulus <strong>{{ qc.passed_quantity }}</strong>, Gagal <strong>{{ qc.failed_quantity }}</strong> {{ qc.unit_code }}
-                                        (Sisa Putaway: {{ qc.passed_pending_putaway_quantity }})
+                                        · Lulus <strong>{{ formatStockQuantity(qc.passed_quantity) }}</strong>, Gagal <strong>{{ formatStockQuantity(qc.failed_quantity, qc.unit_code || '') }}</strong>
+                                        (Sisa Putaway: {{ formatStockQuantity(qc.passed_pending_putaway_quantity) }})
                                         <span v-if="qc.quarantine_location"> · Karantina {{ qc.quarantine_location.code }}</span>
                                         <span v-if="qc.is_reversed" class="ml-1 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-medium text-rose-700">Dibalik</span>
                                         <div class="text-[11px] text-slate-500">
@@ -935,7 +1276,7 @@ function ledgerLinkLocation(sourceType, postingId) {
                                 >
                                     <div>
                                         <span class="font-semibold text-slate-900">Putaway #{{ pw.id }}</span>
-                                        · {{ pw.quantity }} {{ pw.unit_code }} (QC #{{ pw.qc_result_id }})
+                                        · {{ formatStockQuantity(pw.quantity, pw.unit_code || '') }} (QC #{{ pw.qc_result_id }})
                                         → FG {{ pw.finished_goods_location?.code || `#${pw.finished_goods_location_id}` }}
                                         <span v-if="pw.is_reversed" class="ml-1 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-medium text-rose-700">Dibalik</span>
                                         <div class="text-[11px] text-slate-500">
@@ -956,7 +1297,7 @@ function ledgerLinkLocation(sourceType, postingId) {
                                         type="button"
                                         class="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
                                         :data-testid="`wo-reverse-putaway-btn-${pw.id}`"
-                                        @click="openActionModal('production_reversal', { reversalTarget: { sourceType: 'putaway', sourceId: pw.id, label: `Putaway #${pw.id} (${pw.quantity} ${pw.unit_code})` } })"
+                                        @click="openActionModal('production_reversal', { reversalTarget: { sourceType: 'putaway', sourceId: pw.id, label: `Putaway #${pw.id} (${formatStockQuantity(pw.quantity, pw.unit_code || '')})` } })"
                                     >
                                         <RotateCcw class="size-3" /> Balik Putaway
                                     </button>
@@ -1028,7 +1369,7 @@ function ledgerLinkLocation(sourceType, postingId) {
                                     <td class="px-2.5 py-1 font-mono text-slate-600">#{{ line.material_issue_line_id }}</td>
                                     <td class="px-2.5 py-1 text-slate-800">{{ line.item_code }} — {{ line.item_name }}</td>
                                     <td class="px-2.5 py-1 text-slate-600">{{ line.wip_location?.code || '-' }}</td>
-                                    <td class="px-2.5 py-1 text-right tabular-nums">{{ line.quantity }} {{ line.unit_code }}</td>
+                                    <td class="px-2.5 py-1 text-right tabular-nums">{{ formatStockQuantity(line.quantity, line.unit_code || '') }}</td>
                                 </tr>
                             </tbody>
                         </table>
@@ -1112,6 +1453,7 @@ function ledgerLinkLocation(sourceType, postingId) {
                     </button>
                 </div>
             </div>
+        </div>
         </div>
 
         <!-- Operational Action Form Modal -->

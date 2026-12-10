@@ -109,6 +109,28 @@ function makeUsers() {
             ],
             employee: { id: 24, company_id: 1, name: 'Operator Issue Saja', company: { id: 1, code: 'PSI', name: 'PT Padma Soode' } },
         },
+        batchOnly: {
+            id: 205,
+            account_type: 'employee',
+            roles: [],
+            all_permissions: [
+                'warehouse-master.read',
+                'manufacturing-work-orders.view',
+                'manufacturing-work-orders.post-production-batches',
+            ],
+            employee: { id: 25, company_id: 1, name: 'Operator Produksi Batch', company: { id: 1, code: 'PSI', name: 'PT Padma Soode' } },
+        },
+        qcOnly: {
+            id: 206,
+            account_type: 'employee',
+            roles: [],
+            all_permissions: [
+                'warehouse-master.read',
+                'manufacturing-work-orders.view',
+                'manufacturing-work-orders.inspect-production',
+            ],
+            employee: { id: 26, company_id: 1, name: 'Petugas QC Produksi', company: { id: 1, code: 'PSI', name: 'PT Padma Soode' } },
+        },
     }
 }
 
@@ -312,6 +334,7 @@ function createMockState() {
                     location_name: m.source_location?.name || '-',
                     quantity_delta: `-${l.quantity}`,
                     unit_code: l.unit_code,
+                    unit: { code: l.unit_code },
                 })
                 movements.push({
                     id: m.stock_posting_id * 10 + moveIdx++,
@@ -323,6 +346,7 @@ function createMockState() {
                     location_name: m.wip_location?.name || '-',
                     quantity_delta: l.quantity,
                     unit_code: l.unit_code,
+                    unit: { code: l.unit_code },
                 })
             }
             list.push({
@@ -418,9 +442,9 @@ function createMockState() {
             can_release: false,
             can_cancel: false,
             can_issue_materials: isRel && (persona === 'fullOperator' || persona === 'issueOnlyNoLookup' || persona === 'issueOnlyWithLookup'),
-            can_post_production_batches: isRel && persona === 'fullOperator',
+            can_post_production_batches: isRel && (persona === 'fullOperator' || persona === 'batchOnly'),
             can_return_materials: isRel && persona === 'fullOperator',
-            can_inspect_production: isRel && persona === 'fullOperator',
+            can_inspect_production: isRel && (persona === 'fullOperator' || persona === 'qcOnly'),
             can_putaway_production: isRel && persona === 'fullOperator',
             can_reverse_production: isRel && persona === 'fullOperator',
             can_close: isRel && (persona === 'fullOperator' || persona === 'issueOnlyNoLookup'),
@@ -961,6 +985,58 @@ async function run() {
     const errors = []
     const evidence = {}
 
+    async function clickWoAction(p, testId) {
+        const direct = p.locator(`[data-testid="${testId}"]`)
+        if (await direct.count() > 0 && await direct.first().isVisible()) {
+            await direct.first().click()
+            return
+        }
+        await p.click('[data-testid="wo-more-actions-btn"]')
+        await p.waitForSelector(`[data-testid="${testId}"]`)
+        await p.click(`[data-testid="${testId}"]`)
+    }
+
+    async function measureAboveFoldAndOverflow(p) {
+        const metrics = await p.evaluate(() => {
+            const vw = window.innerWidth
+            const vh = window.innerHeight
+            const rectOf = (sel) => {
+                const el = document.querySelector(sel)
+                if (!el) return null
+                const r = el.getBoundingClientRect()
+                return { top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right), inViewport: r.top >= 0 && r.bottom <= vh && r.left >= 0 && r.right <= vw }
+            }
+            return {
+                viewport: { vw, vh },
+                status: rectOf('[data-testid="wo-detail-status"]'),
+                progress: rectOf('[data-testid="wo-summary-progress"]'),
+                primaryAction: rectOf('[data-testid="wo-header-actions"] button'),
+            }
+        })
+        assert.equal(metrics.status?.inViewport, true, `status not in viewport: ${JSON.stringify(metrics)}`)
+        assert.equal(metrics.progress?.inViewport, true, `progress not in viewport: ${JSON.stringify(metrics)}`)
+        assert.equal(metrics.primaryAction?.inViewport, true, `primaryAction not in viewport: ${JSON.stringify(metrics)}`)
+        return metrics
+    }
+
+    async function assertMaterialsNoHorizontalScroll(p) {
+        await p.click('[data-testid="wo-tab-materials"]')
+        await p.waitForSelector('[data-testid="wo-panel-materials"]')
+        const overflow = await p.evaluate(() => {
+            const table = document.querySelector('[data-testid="wo-lines-table"]')
+            const panel = document.querySelector('[data-testid="wo-panel-materials"]')
+            return {
+                tableScrollWidth: table?.scrollWidth ?? 0,
+                tableClientWidth: table?.clientWidth ?? 0,
+                panelScrollWidth: panel?.scrollWidth ?? 0,
+                panelClientWidth: panel?.clientWidth ?? 0,
+            }
+        })
+        assert.ok(overflow.tableScrollWidth <= overflow.tableClientWidth + 1, `Horizontal overflow in Bahan table: ${JSON.stringify(overflow)}`)
+        assert.ok(overflow.panelScrollWidth <= overflow.panelClientWidth + 1, `Horizontal overflow in Bahan panel: ${JSON.stringify(overflow)}`)
+        return overflow
+    }
+
     try {
         // =========================================================================
         // 1. DESKTOP (1440x960)
@@ -975,27 +1051,58 @@ async function run() {
         await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
         await page.waitForSelector('[data-testid="wo-detail-btn-1"]')
 
-        // --- SCENARIO 1: Direct Path (WO #1: partial issue -> direct FG batch -> return remaining WIP -> close -> filter closed) ---
+        // --- SCENARIO 1: Direct Path (WO #1: Ringkasan/Bahan/Produksi/Riwayat layout + partial issue -> direct FG batch -> return remaining WIP -> close -> filter closed) ---
         await page.click('[data-testid="wo-detail-btn-1"]')
         await page.waitForSelector('[data-testid="wo-operations-panel"]')
-        await page.click('[data-testid="wo-op-open-issue-btn"]')
+        // Verify Ringkasan is initial tab, above-the-fold status/progress/primary action, and keyboard tab + menu + Escape focus
+        assert.equal((await page.textContent('[data-testid="wo-summary-progress"]')).trim(), '0 dari 10 PCS diproduksi')
+        assert.equal(await page.locator('[data-testid="wo-close-blocker-summary"]').count(), 1)
+        const desktopFold = await measureAboveFoldAndOverflow(page)
+        // Keyboard navigation: ArrowRight switches Ringkasan -> Bahan; Escape on Aksi Lainnya restores focus
+        await page.focus('[data-testid="wo-tab-summary"]')
+        await page.keyboard.press('ArrowRight')
+        await page.waitForSelector('[data-testid="wo-panel-materials"]')
+        const desktopMaterialsOverflow = await assertMaterialsNoHorizontalScroll(page)
+        await page.click('[data-testid="wo-more-actions-btn"]')
+        await page.waitForSelector('[data-testid="wo-more-actions-menu"]')
+        await page.waitForSelector('[data-testid="wo-menu-close-blocker"]')
+        await page.keyboard.press('Escape')
+        assert.equal(await page.locator('[data-testid="wo-more-actions-menu"]').count(), 0)
+        assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-testid')), 'wo-more-actions-btn')
+        // Verify Riwayat tab holds creator/release metadata
+        await page.click('[data-testid="wo-tab-history"]')
+        await page.waitForSelector('[data-testid="wo-history-metadata"]')
+        await page.click('[data-testid="wo-tab-summary"]')
+        evidence.desktopDetailLayout = { fold: desktopFold, materialsOverflow: desktopMaterialsOverflow }
+
+        await clickWoAction(page, 'wo-op-open-issue-btn')
         await page.waitForSelector('[data-testid="wo-issue-line-qty-0"]')
+        const issueOpt0 = (await page.textContent('[data-testid="wo-issue-line-select-0"] option[value="101"]')).trim()
+        assert.match(issueOpt0, /Sisa jatah: 4 KG/)
+        assert.equal(issueOpt0.includes('4.0000'), false)
         await page.fill('[data-testid="wo-issue-line-qty-0"]', '4')
         await page.fill('[data-testid="wo-issue-line-qty-1"]', '20')
         await page.click('[data-testid="wo-op-submit-btn"]')
         await page.waitForSelector('[data-testid="wo-op-form-modal"]', { state: 'detached' })
         await dismissSwal(page)
-        assert.match(await page.textContent('[data-testid="wo-line-in-wip-0"]'), /4\.0000/)
+        // Check WIP inside expandable Bahan detail
+        await page.click('[data-testid="wo-tab-materials"]')
+        await page.click('[data-testid="wo-line-expand-btn-0"]')
+        await page.waitForSelector('[data-testid="wo-line-details-0"]')
+        assert.equal((await page.textContent('[data-testid="wo-line-in-wip-0"]')).trim(), '4 KG')
 
         // Post direct FG batch (consume 3.5 kg A & 18 pcs B -> output 10 pcs FG)
         const wo1Issue = mockState.materialIssues.find((m) => m.work_order_id === 1)
         const wo1AllocA = wo1Issue.lines[0].id
         const wo1AllocB = wo1Issue.lines[1].id
-        await page.click('[data-testid="wo-op-open-batch-btn"]')
+        await clickWoAction(page, 'wo-op-open-batch-btn')
         await page.waitForSelector('[data-testid="wo-batch-line-alloc-0"]')
+        const allocOptA = (await page.textContent(`[data-testid="wo-batch-line-alloc-0"] option[value="${wo1AllocA}"]`)).trim()
+        assert.match(allocOptA, /Sisa 4 KG/)
+        assert.equal(allocOptA.includes('4.0000'), false)
         await page.fill('[data-testid="wo-batch-output-qty"]', '10')
         await page.selectOption('[data-testid="wo-batch-line-alloc-0"]', String(wo1AllocA))
-        await page.fill('[data-testid="wo-batch-line-qty-0"]', '3.5')
+        await page.fill('[data-testid="wo-batch-line-qty-0"]', '3,5')
         await page.click('[data-testid="wo-batch-add-line-btn"]')
         await page.selectOption('[data-testid="wo-batch-line-alloc-1"]', String(wo1AllocB))
         await page.fill('[data-testid="wo-batch-line-qty-1"]', '18')
@@ -1007,30 +1114,41 @@ async function run() {
         assert.equal(directBatchPayload.finished_goods_location_id, 12)
         assert.equal('qc_location_id' in directBatchPayload, false)
         assert.equal(directBatchPayload.lines[0].material_issue_line_id, wo1AllocA)
-        assert.match(await page.textContent('[data-testid="wo-progress-finished-goods"]'), /10\.0000/)
+        assert.equal(directBatchPayload.lines[0].quantity, '3.5000')
+        await page.click('[data-testid="wo-tab-production"]')
+        await page.waitForSelector('[data-testid="wo-progress-finished-goods"]')
+        assert.equal((await page.textContent('[data-testid="wo-progress-finished-goods"]')).trim(), '10 PCS')
 
-        // Return remaining WIP (0.5 kg A & 2 pcs B)
-        await page.click('[data-testid="wo-op-open-return-btn"]')
+        // Return remaining WIP (0.5 kg A & 2 pcs B) using comma decimal input
+        await clickWoAction(page, 'wo-op-open-return-btn')
         await page.waitForSelector('[data-testid="wo-return-line-alloc-0"]')
         await page.selectOption('[data-testid="wo-return-line-alloc-0"]', String(wo1AllocA))
-        await page.fill('[data-testid="wo-return-line-qty-0"]', '0.5')
+        await page.fill('[data-testid="wo-return-line-qty-0"]', '0,5')
         await page.click('[data-testid="wo-return-add-line-btn"]')
         await page.selectOption('[data-testid="wo-return-line-alloc-1"]', String(wo1AllocB))
         await page.fill('[data-testid="wo-return-line-qty-1"]', '2')
         await page.click('[data-testid="wo-op-submit-btn"]')
         await page.waitForSelector('[data-testid="wo-op-form-modal"]', { state: 'detached' })
         await dismissSwal(page)
-        assert.match(await page.textContent('[data-testid="wo-line-in-wip-0"]'), /0\.0000/)
-        assert.match(await page.textContent('[data-testid="wo-line-in-wip-1"]'), /0\.0000/)
+        assert.equal(mockState.recordedRequests.materialReturns.at(-1).payload.lines[0].quantity, '0.5000')
+        await page.click('[data-testid="wo-tab-materials"]')
+        await page.waitForSelector('[data-testid="wo-line-details-0"]')
+        await page.click('[data-testid="wo-line-expand-btn-1"]')
+        await page.waitForSelector('[data-testid="wo-line-details-1"]')
+        assert.equal((await page.textContent('[data-testid="wo-line-in-wip-0"]')).trim(), '0 KG')
+        assert.equal((await page.textContent('[data-testid="wo-line-in-wip-1"]')).trim(), '0 PCS')
 
-        // Close WO #1 (target met -> reason optional)
-        await page.click('[data-testid="wo-op-open-close-btn"]')
+        // Close WO #1 (target met & reconciled -> Tutup WO is now primary action!)
+        await clickWoAction(page, 'wo-op-open-close-btn')
         await page.waitForSelector('[data-testid="wo-close-ready"]')
         await page.click('[data-testid="wo-op-submit-btn"]')
         await page.waitForSelector('[data-testid="wo-op-form-modal"]', { state: 'detached' })
         await dismissSwal(page)
         await page.waitForFunction(() => document.querySelector('[data-testid="wo-detail-status"]')?.textContent?.trim() === 'Ditutup')
-        await page.click('[aria-label="Tutup detail Work Order"]')
+        // Escape closes modal and restores focus to opener button
+        await page.keyboard.press('Escape')
+        await page.waitForSelector('[data-testid="wo-detail-modal"]', { state: 'detached' })
+        assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-testid')), 'wo-detail-btn-1')
 
         // Filter status=closed shows WO #1
         await page.selectOption('[data-testid="wo-filter-status"]', 'closed')
@@ -1042,7 +1160,7 @@ async function run() {
         // --- SCENARIO 2: Pilot QC Path (WO #2: target 25, issue 8/40, batch 18 QC consuming 7.5/38, return 0.5/2, QC 17/1, putaway 10+7, close requires reason, reopen) ---
         await page.click('[data-testid="wo-detail-btn-2"]')
         await page.waitForSelector('[data-testid="wo-operations-panel"]')
-        await page.click('[data-testid="wo-op-open-issue-btn"]')
+        await clickWoAction(page, 'wo-op-open-issue-btn')
         await page.fill('[data-testid="wo-issue-line-qty-0"]', '8')
         await page.fill('[data-testid="wo-issue-line-qty-1"]', '40')
         await page.click('[data-testid="wo-op-submit-btn"]')
@@ -1053,7 +1171,7 @@ async function run() {
         const wo2AllocA = wo2Issue.lines[0].id
         const wo2AllocB = wo2Issue.lines[1].id
 
-        await page.click('[data-testid="wo-op-open-batch-btn"]')
+        await clickWoAction(page, 'wo-op-open-batch-btn')
         await page.click('[data-testid="wo-batch-dest-qc-radio"]')
         await page.fill('[data-testid="wo-batch-output-qty"]', '18')
         await page.selectOption('[data-testid="wo-batch-line-alloc-0"]', String(wo2AllocA))
@@ -1070,8 +1188,8 @@ async function run() {
         assert.equal('finished_goods_location_id' in qcBatchPayload, false)
         const wo2Batch = mockState.productionBatches.find((b) => b.work_order_id === 2)
 
-        // Return remaining WIP (0.5000 kg A & 2 pcs B)
-        await page.click('[data-testid="wo-op-open-return-btn"]')
+        // Return remaining WIP (0.5000 kg A & 2 pcs B) — still accessible via Aksi Lainnya even while QC is pending
+        await clickWoAction(page, 'wo-op-open-return-btn')
         await page.selectOption('[data-testid="wo-return-line-alloc-0"]', String(wo2AllocA))
         await page.fill('[data-testid="wo-return-line-qty-0"]', '0.5000')
         await page.click('[data-testid="wo-return-add-line-btn"]')
@@ -1081,10 +1199,11 @@ async function run() {
         await page.waitForSelector('[data-testid="wo-op-form-modal"]', { state: 'detached' })
         await dismissSwal(page)
 
-        // Open Batches tab -> inspect QC: 17 passed, 1 failed -> Quarantine
-        await page.click('[data-testid="wo-history-tab-production_batches"]')
+        // Open Produksi & QC tab (auto-loads batches) -> inspect QC: 17 passed, 1 failed -> Quarantine
+        await page.click('[data-testid="wo-tab-production"]')
         await page.waitForSelector(`[data-testid="wo-batch-inspect-btn-${wo2Batch.id}"]`)
         await page.click(`[data-testid="wo-batch-inspect-btn-${wo2Batch.id}"]`)
+        assert.equal(await page.inputValue('[data-testid="wo-qc-passed-qty"]'), '18')
         await page.fill('[data-testid="wo-qc-passed-qty"]', '17')
         await page.fill('[data-testid="wo-qc-failed-qty"]', '1')
         await page.waitForSelector('[data-testid="wo-qc-quarantine-location"]')
@@ -1096,11 +1215,12 @@ async function run() {
         await page.waitForSelector(`[data-testid="wo-batch-putaway-btn-${wo2Batch.id}"]`)
         await page.click(`[data-testid="wo-batch-putaway-btn-${wo2Batch.id}"]`)
         await page.waitForFunction(() => document.querySelector('[data-testid="wo-putaway-qc-result"]')?.value)
+        assert.equal(await page.inputValue('[data-testid="wo-putaway-qty"]'), '17')
         await page.fill('[data-testid="wo-putaway-qty"]', '10')
         await page.click('[data-testid="wo-op-submit-btn"]')
         await page.waitForSelector('[data-testid="wo-op-form-modal"]', { state: 'detached' })
         await dismissSwal(page)
-        assert.match(await page.textContent('[data-testid="wo-progress-pending-putaway"]'), /7\.0000/)
+        assert.equal((await page.textContent('[data-testid="wo-progress-pending-putaway"]')).trim(), '7 PCS')
 
         // Putaway #2 (remaining 7 PCS) with 503-after-commit + refresh + temporary 403 + replay 200!
         const putawaysBefore503 = mockState.putaways.length
@@ -1114,7 +1234,7 @@ async function run() {
         const putawayInitialReq = structuredClone(mockState.recordedRequests.putaways.at(-1).payload)
         assert.equal(mockState.putaways.length, putawaysBefore503 + 1)
 
-        // Refresh page & reopen WO #2 -> pending banner appears with NO Abaikan button
+        // Refresh page & reopen WO #2 -> pending banner appears across ALL tabs with NO Abaikan button
         await page.reload()
         await page.waitForFunction(() => typeof window.navigateTo === 'function')
         await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
@@ -1122,6 +1242,11 @@ async function run() {
         await page.click('[data-testid="wo-detail-btn-2"]')
         await page.waitForSelector('[data-testid="wo-op-pending-recovery-banner"]')
         assert.equal(await page.locator('[data-testid="wo-op-pending-recovery-banner"] button:has-text("Abaikan")').count(), 0)
+        for (const tabId of ['wo-tab-materials', 'wo-tab-production', 'wo-tab-history', 'wo-tab-summary']) {
+            await page.click(`[data-testid="${tabId}"]`)
+            assert.equal(await page.locator('[data-testid="wo-op-pending-recovery-banner"]').isVisible(), true)
+            assert.equal(await page.locator('[data-testid="wo-op-retry-pending-btn-putaway"]').isVisible(), true)
+        }
 
         // Temporary 403 on replay preserves pending!
         mockState.setNextPutawayOverride({ type: '403' })
@@ -1145,16 +1270,22 @@ async function run() {
             putawayDelta: 1,
         }
 
-        // Assert Pilot QC final numbers: 17 FG, 1 Quarantine, 0 pending QC/putaway, 0 WIP
-        assert.match(await page.textContent('[data-testid="wo-progress-finished-goods"]'), /17\.0000/)
-        assert.match(await page.textContent('[data-testid="wo-progress-failed"]'), /1\.0000/)
-        assert.match(await page.textContent('[data-testid="wo-progress-pending-qc"]'), /0\.0000/)
-        assert.match(await page.textContent('[data-testid="wo-progress-pending-putaway"]'), /0\.0000/)
-        assert.match(await page.textContent('[data-testid="wo-line-in-wip-0"]'), /0\.0000/)
-        assert.match(await page.textContent('[data-testid="wo-line-in-wip-1"]'), /0\.0000/)
+        // Assert Pilot QC final numbers: 17 FG, 1 Quarantine, 0 pending QC/putaway in Produksi & QC, 0 WIP in Bahan
+        await page.click('[data-testid="wo-tab-production"]')
+        await page.waitForSelector('[data-testid="wo-progress-finished-goods"]')
+        assert.equal((await page.textContent('[data-testid="wo-progress-finished-goods"]')).trim(), '17 PCS')
+        assert.equal((await page.textContent('[data-testid="wo-progress-failed"]')).trim(), '1 PCS')
+        assert.equal((await page.textContent('[data-testid="wo-progress-pending-qc"]')).trim(), '0 PCS')
+        assert.equal((await page.textContent('[data-testid="wo-progress-pending-putaway"]')).trim(), '0 PCS')
+        await page.click('[data-testid="wo-tab-materials"]')
+        await page.click('[data-testid="wo-line-expand-btn-0"]')
+        await page.click('[data-testid="wo-line-expand-btn-1"]')
+        await page.waitForSelector('[data-testid="wo-line-in-wip-0"]')
+        assert.equal((await page.textContent('[data-testid="wo-line-in-wip-0"]')).trim(), '0 KG')
+        assert.equal((await page.textContent('[data-testid="wo-line-in-wip-1"]')).trim(), '0 PCS')
 
         // Close requires reason because 18 < 25
-        await page.click('[data-testid="wo-op-open-close-btn"]')
+        await clickWoAction(page, 'wo-op-open-close-btn')
         await page.click('[data-testid="wo-op-submit-btn"]')
         await page.waitForSelector('[data-testid="wo-close-reason-error"]')
         await page.fill('[data-testid="wo-close-reason"]', 'Output 18/25 cukup untuk jadwal pengiriman.')
@@ -1164,20 +1295,21 @@ async function run() {
         await page.waitForFunction(() => document.querySelector('[data-testid="wo-detail-status"]')?.textContent?.trim() === 'Ditutup')
 
         // Reopen with mandatory reason
-        await page.click('[data-testid="wo-op-open-reopen-btn"]')
+        await clickWoAction(page, 'wo-op-open-reopen-btn')
         await page.fill('[data-testid="wo-reopen-reason"]', 'Perlu uji koreksi pembalikan.')
         await page.click('[data-testid="wo-op-submit-btn"]')
         await page.waitForSelector('[data-testid="wo-op-form-modal"]', { state: 'detached' })
         await dismissSwal(page)
         await page.waitForFunction(() => document.querySelector('[data-testid="wo-detail-status"]')?.textContent?.trim() === 'Dirilis')
 
-        // Check closure events tab has close & reopen
+        // Check closure events tab in Riwayat has close & reopen
+        await page.click('[data-testid="wo-tab-history"]')
         await page.click('[data-testid="wo-history-tab-closure_events"]')
         await page.waitForSelector('[data-testid^="wo-closure-event-"]')
         assert.match(await page.textContent('[data-testid="wo-history-panel-closure_events"]'), /Pembukaan Kembali/)
 
         // --- SCENARIO 3: Reversal 409 conflict (batch before putaway/QC) -> valid dependency order (Putaway #2 -> #1 -> QC -> Batch) ---
-        await page.click('[data-testid="wo-history-tab-production_batches"]')
+        await page.click('[data-testid="wo-tab-production"]')
         await page.waitForSelector(`[data-testid="wo-reverse-batch-btn-${wo2Batch.id}"]`)
         await page.click(`[data-testid="wo-reverse-batch-btn-${wo2Batch.id}"]`)
         await page.fill('[data-testid="wo-reversal-reason"]', 'Coba balik batch sebelum QC')
@@ -1216,7 +1348,7 @@ async function run() {
         await page.waitForSelector('[data-testid="wo-operations-panel"]')
 
         // 4a. Paginated allocation picker: select page-1 allocation in row 0 -> load page 2 -> row 0 preserved -> select page-2 allocation #525 in row 1 -> submit
-        await page.click('[data-testid="wo-op-open-batch-btn"]')
+        await clickWoAction(page, 'wo-op-open-batch-btn')
         await page.waitForSelector('[data-testid="wo-op-alloc-load-more-btn"]')
         const page1AllocId = String(mockState.materialIssues[0].lines[0].id)
         const page2AllocId = String(mockState.materialIssues[25].lines[0].id)
@@ -1236,7 +1368,7 @@ async function run() {
         assert.deepEqual(pagedBatchPayload.lines.map((l) => l.material_issue_line_id), [Number(page1AllocId), Number(page2AllocId)])
 
         // 4b. 422 row error mapped to exact lines.1.quantity & 409 version conflict reloads WO
-        await page.click('[data-testid="wo-op-open-issue-btn"]')
+        await clickWoAction(page, 'wo-op-open-issue-btn')
         await page.fill('[data-testid="wo-issue-line-qty-0"]', '1')
         await page.fill('[data-testid="wo-issue-line-qty-1"]', '2')
         mockState.setNextIssueOverride({ type: '422_row1' })
@@ -1280,6 +1412,12 @@ async function run() {
         await page.click('[data-testid="wo-detail-btn-3"]')
         await page.waitForSelector('[data-testid="wo-op-pending-recovery-banner"]')
         assert.equal(await page.locator('[data-testid="wo-op-pending-recovery-banner"] button:has-text("Abaikan")').count(), 0)
+        // Pending banner remains reachable from every tab
+        for (const tabId of ['wo-tab-materials', 'wo-tab-production', 'wo-tab-history', 'wo-tab-summary']) {
+            await page.click(`[data-testid="${tabId}"]`)
+            assert.equal(await page.locator('[data-testid="wo-op-pending-recovery-banner"]').isVisible(), true)
+            assert.equal(await page.locator('[data-testid="wo-op-retry-pending-btn-material_issue"]').isVisible(), true)
+        }
 
         // Temporary 404 keeps pending intact
         mockState.setNextIssueOverride({ type: '404' })
@@ -1314,7 +1452,7 @@ async function run() {
 
         // 4e. Company switch while replay response is held -> late 200 from Company 1 does NOT open modal on Company 2
         mockState.setNextIssueOverride({ type: '503_after_commit' })
-        await page.click('[data-testid="wo-op-open-issue-btn"]')
+        await clickWoAction(page, 'wo-op-open-issue-btn')
         await page.fill('[data-testid="wo-issue-line-qty-0"]', '1')
         await page.fill('[data-testid="wo-issue-line-qty-1"]', '1')
         await page.click('[data-testid="wo-op-submit-btn"]')
@@ -1338,6 +1476,7 @@ async function run() {
         const postingListBeforeC2 = mockState.recordedRequests.stockPostings.length
         await page.click('[data-testid="wo-detail-btn-4"]')
         await page.waitForSelector('[data-testid="wo-operations-panel"]')
+        await page.click('[data-testid="wo-tab-history"]')
         await page.click('[data-testid="wo-history-tab-material_issues"]')
         await page.waitForSelector('[data-testid^="wo-issue-ledger-link-"]')
         await page.click('[data-testid^="wo-issue-ledger-link-"]')
@@ -1366,13 +1505,20 @@ async function run() {
         assert.equal(c2SelectedCompany, '2')
         assert.equal(c2DetailReqs.some((r) => r.companyId === 2 && r.postingId === 9501 && r.status === 200), true)
         assert.equal(c2DetailReqs.some((r) => r.companyId === 1 && r.postingId === 9501), false)
-        await page.waitForFunction(() => document.body.textContent?.includes('Detail Posting Mutasi #9501') && document.body.textContent?.includes('Gudang Produksi B1'))
+        await page.waitForFunction(() => {
+            const text = document.body.textContent || ''
+            return text.includes('Detail Posting Mutasi #9501')
+                && text.includes('Gudang Produksi B1')
+                && text.includes('+2 KG')
+                && text.includes('-2 KG')
+                && !text.includes('2.0000')
+        })
         evidence.crossCompanyLedgerDesktop = c2Diag
 
         // Return to Work Orders for Scenario 5
         await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
 
-        // --- SCENARIO 5: Viewer, Per-action operator, & Lookup 403 ---
+        // --- SCENARIO 5: Viewer, Warehouse, Production Operator, QC Officer, & Lookup 403 ---
         currentPersona = 'viewerOnly'
         await page.evaluate((u) => window.setSmokeUser(u), users.viewerOnly)
         await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
@@ -1382,6 +1528,8 @@ async function run() {
         assert.equal(await page.locator('[data-testid="wo-op-open-issue-btn"]').count(), 0)
         assert.equal(await page.locator('[data-testid="wo-op-open-batch-btn"]').count(), 0)
         assert.equal(await page.locator('[data-testid="wo-op-open-reopen-btn"]').count(), 0)
+        assert.equal(await page.locator('[data-testid="wo-more-actions-btn"]').count(), 0)
+        await page.click('[data-testid="wo-tab-history"]')
         await page.click('[data-testid="wo-history-tab-material_issues"]')
         await page.waitForSelector('[data-testid^="wo-issue-card-"]')
         assert.equal(await page.locator('[data-testid^="wo-issue-ledger-link-"]').count(), 0)
@@ -1389,6 +1537,7 @@ async function run() {
         assert.match(viewerIssueText, /Posting Ledger:\s*#\d+/)
         await page.click('[aria-label="Tutup detail Work Order"]')
 
+        // Warehouse officer (issueOnlyWithLookup): Primary action is Keluarkan Bahan, no other actions
         currentPersona = 'issueOnlyWithLookup'
         await page.evaluate((u) => window.setSmokeUser(u), users.issueOnlyWithLookup)
         await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
@@ -1397,12 +1546,43 @@ async function run() {
         await page.waitForSelector('[data-testid="wo-op-open-issue-btn"]')
         assert.equal(await page.locator('[data-testid="wo-op-open-batch-btn"]').count(), 0)
         assert.equal(await page.locator('[data-testid="wo-op-open-close-btn"]').count(), 0)
+        assert.equal(await page.locator('[data-testid="wo-more-actions-btn"]').count(), 0)
+        await page.click('[aria-label="Tutup detail Work Order"]')
+
+        // Production operator (batchOnly): Primary action is Catat Batch Produksi
+        currentPersona = 'batchOnly'
+        await page.evaluate((u) => window.setSmokeUser(u), users.batchOnly)
+        await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
+        await page.waitForSelector('[data-testid="wo-detail-btn-2"]')
+        await page.click('[data-testid="wo-detail-btn-2"]')
+        await page.waitForSelector('[data-testid="wo-op-open-batch-btn"]')
+        assert.equal(await page.locator('[data-testid="wo-op-open-issue-btn"]').count(), 0)
+        assert.equal(await page.locator('[data-testid="wo-op-open-close-btn"]').count(), 0)
+        assert.equal(await page.locator('[data-testid="wo-more-actions-btn"]').count(), 0)
+        await page.click('[aria-label="Tutup detail Work Order"]')
+
+        // QC officer (qcOnly): Primary action is Inspeksi QC -> navigates to Produksi & QC tab
+        currentPersona = 'qcOnly'
+        await page.evaluate((u) => window.setSmokeUser(u), users.qcOnly)
+        await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
+        await page.waitForSelector('[data-testid="wo-detail-btn-2"]')
+        await page.click('[data-testid="wo-detail-btn-2"]')
+        await page.waitForSelector('[data-testid="wo-op-go-qc-btn"]')
+        assert.equal(await page.locator('[data-testid="wo-op-open-issue-btn"]').count(), 0)
+        assert.equal(await page.locator('[data-testid="wo-op-open-batch-btn"]').count(), 0)
+        await page.click('[data-testid="wo-op-go-qc-btn"]')
+        await page.waitForSelector('[data-testid="wo-panel-production"]')
         await page.click('[aria-label="Tutup detail Work Order"]')
 
         // Single-company authorized operator opens posting detail from WO #1 (Company 1)
+        currentPersona = 'issueOnlyWithLookup'
+        await page.evaluate((u) => window.setSmokeUser(u), users.issueOnlyWithLookup)
+        await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
+        await page.waitForSelector('[data-testid="wo-detail-btn-1"]')
         const postingDetailsBeforeC1 = mockState.recordedRequests.stockPostingDetails.length
         await page.click('[data-testid="wo-detail-btn-1"]')
         await page.waitForSelector('[data-testid="wo-operations-panel"]')
+        await page.click('[data-testid="wo-tab-history"]')
         await page.click('[data-testid="wo-history-tab-material_issues"]')
         await page.waitForSelector('[data-testid^="wo-issue-ledger-link-"]')
         const c1LinkText = await page.textContent('[data-testid^="wo-issue-ledger-link-"]')
@@ -1421,6 +1601,12 @@ async function run() {
             url: c1NavUrl.pathname + c1NavUrl.search,
             detailRequests: c1DetailReqs,
         }
+        evidence.roleChecks = {
+            viewer: { actionsVisible: 0, ledgerLinks: 0 },
+            warehouse: { primary: 'wo-op-open-issue-btn', moreActions: 0 },
+            productionOperator: { primary: 'wo-op-open-batch-btn', moreActions: 0 },
+            qcOfficer: { primary: 'wo-op-go-qc-btn', navigatedToProductionTab: true },
+        }
         await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
 
         // Lookup 403 blocks location-dependent submit (material_issue -> 0 POST), but non-location action (reopen on WO #1) STILL works!
@@ -1431,7 +1617,7 @@ async function run() {
         await page.waitForSelector('[data-testid="wo-detail-btn-2"]')
         await page.click('[data-testid="wo-detail-btn-2"]')
         await page.waitForSelector('[data-testid="wo-op-location-lookup-error"]')
-        await page.click('[data-testid="wo-op-open-issue-btn"]')
+        await clickWoAction(page, 'wo-op-open-issue-btn')
         await page.waitForSelector('[data-testid="wo-op-form-location-blocked"]')
         assert.equal(await page.isDisabled('[data-testid="wo-op-submit-btn"]'), true)
         await page.click('[aria-label="Tutup form aksi produksi"]')
@@ -1439,7 +1625,7 @@ async function run() {
 
         await page.click('[data-testid="wo-detail-btn-1"]')
         await page.waitForSelector('[data-testid="wo-op-open-reopen-btn"]')
-        await page.click('[data-testid="wo-op-open-reopen-btn"]')
+        await clickWoAction(page, 'wo-op-open-reopen-btn')
         await page.fill('[data-testid="wo-reopen-reason"]', 'Reopen tetap berjalan meski lookup lokasi 403')
         await page.click('[data-testid="wo-op-submit-btn"]')
         await page.waitForSelector('[data-testid="wo-op-form-modal"]', { state: 'detached' })
@@ -1464,6 +1650,12 @@ async function run() {
         await mPage.click('[data-testid="wo-detail-btn-3"]')
         await mPage.waitForSelector('[data-testid="wo-operations-panel"]')
 
+        // Verify mobile above-the-fold status, progress, primary action & ZERO horizontal overflow in Bahan tab
+        const mobileFold = await measureAboveFoldAndOverflow(mPage)
+        const mobileMaterialsOverflow = await assertMaterialsNoHorizontalScroll(mPage)
+        await mPage.click('[data-testid="wo-tab-summary"]')
+        evidence.mobileDetailLayout = { fold: mobileFold, materialsOverflow: mobileMaterialsOverflow }
+
         // Mobile QuotaExceededError -> 0 POST
         await mPage.evaluate(() => {
             window.__origSetItem = Storage.prototype.setItem
@@ -1475,7 +1667,7 @@ async function run() {
             }
         })
         const mPostsBefore = mockState.recordedRequests.materialIssues.length
-        await mPage.click('[data-testid="wo-op-open-issue-btn"]')
+        await clickWoAction(mPage, 'wo-op-open-issue-btn')
         await mPage.fill('[data-testid="wo-issue-line-qty-0"]', '1')
         await mPage.fill('[data-testid="wo-issue-line-qty-1"]', '1')
         await mPage.click('[data-testid="wo-op-submit-btn"]')
@@ -1502,6 +1694,7 @@ async function run() {
         await mPage.waitForSelector('[data-testid="wo-detail-btn-4"]')
         await mPage.click('[data-testid="wo-detail-btn-4"]')
         await mPage.waitForSelector('[data-testid="wo-operations-panel"]')
+        await mPage.click('[data-testid="wo-tab-history"]')
         await mPage.click('[data-testid="wo-history-tab-material_issues"]')
         await mPage.waitForSelector('[data-testid^="wo-issue-ledger-link-"]')
         await mPage.click('[data-testid^="wo-issue-ledger-link-"]')

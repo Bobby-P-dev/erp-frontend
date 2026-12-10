@@ -19,6 +19,7 @@ import {
     listCatalogStockItems,
 } from '../../services/manufacturingServices.js'
 import { extractApiError } from '../../services/stockInventoryServices.js'
+import { formatStockQuantity } from '../../utils/stockQuantity.js'
 import {
     getWoStatusMeta,
     loadPendingCreate,
@@ -541,8 +542,8 @@ onBeforeUnmount(() => {
                             <td class="px-4 py-3 text-slate-700">
                                 {{ row.warehouse?.code || `#${row.warehouse_id}` }} — {{ row.warehouse?.name || '-' }}
                             </td>
-                            <td class="px-4 py-3 text-right font-medium tabular-nums text-slate-900">
-                                {{ row.target_quantity }} {{ row.product_unit_code }}
+                            <td class="px-4 py-3 text-right font-medium tabular-nums text-slate-900" :data-testid="`wo-row-target-${row.id}`">
+                                {{ formatStockQuantity(row.target_quantity, row.product_unit_code || '') }}
                             </td>
                             <td class="px-4 py-3">
                                 <span :class="['inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium', getWoStatusMeta(row.status).badgeClass]">

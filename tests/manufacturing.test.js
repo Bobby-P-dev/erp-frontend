@@ -17,6 +17,7 @@ import {
 import {
     parseScaledDecimal4,
     normalizeDecimal4String,
+    formatEditableDecimal,
     validateDecimal4Input,
     validateBomForm,
     buildBomCreatePayload,
@@ -37,6 +38,7 @@ import {
     generateUuidV4,
     normalizeUuidV4,
 } from '../src/utils/manufacturing.js'
+import { formatStockQuantity, formatStockDelta } from '../src/utils/stockQuantity.js'
 
 function makeAuth({ accountType = 'employee', permissions = [], roles = [] } = {}) {
     const permSet = new Set(permissions)
@@ -115,6 +117,73 @@ test('exact decimal scale 4 validation enforces positive, max 4 decimals, overfl
     assert.equal(validateDecimal4Input('10.0000', { allowsFraction: false }), null)
     assert.notEqual(validateDecimal4Input('10.5000', { allowsFraction: false }), null)
     assert.equal(validateDecimal4Input('4.2500', { allowsFraction: true }), null)
+})
+
+test('BOM quantity display formatter trims trailing zeros with comma decimals while preserving canonical API payloads', () => {
+    assert.equal(formatStockQuantity('10.0000'), '10')
+    assert.equal(formatStockQuantity('10.5000'), '10,5')
+    assert.equal(formatStockQuantity('10.0500'), '10,05')
+    assert.equal(formatStockQuantity('10.0050'), '10,005')
+    assert.equal(formatStockQuantity('0.0001'), '0,0001')
+    assert.equal(formatStockQuantity('0.0000'), '0')
+    assert.equal(formatStockQuantity('10.0000', 'PCS'), '10 PCS')
+    assert.equal(formatStockQuantity('10.5000', 'KG'), '10,5 KG')
+    assert.equal(formatStockQuantity('99999999999999.9999'), '99.999.999.999.999,9999')
+    assert.equal(formatStockDelta('10.5000', 'KG'), '+10,5 KG')
+    assert.equal(formatStockDelta('-10.5000', 'KG'), '-10,5 KG')
+    assert.equal(formatStockDelta('0.0000', 'KG'), '0 KG')
+
+    // Editable decimal formatting (no thousand separators, empty for null/undefined/blank)
+    assert.equal(formatEditableDecimal('10.0000'), '10')
+    assert.equal(formatEditableDecimal('10.5000'), '10,5')
+    assert.equal(formatEditableDecimal('10.0050'), '10,005')
+    assert.equal(formatEditableDecimal('0.0001'), '0,0001')
+    assert.equal(formatEditableDecimal('0.0000'), '0')
+    assert.equal(formatEditableDecimal('1250.5000'), '1250,5')
+    assert.equal(formatEditableDecimal(null), '')
+    assert.equal(formatEditableDecimal(''), '')
+
+    // Comma and dot decimal inputs produce identical canonical payloads; invalid inputs remain rejected
+    assert.equal(normalizeDecimal4String('10,5'), '10.5000')
+    assert.equal(normalizeDecimal4String('10.5'), '10.5000')
+    assert.equal(normalizeDecimal4String('10,005'), '10.0050')
+    assert.equal(normalizeDecimal4String('0,0001'), '0.0001')
+    assert.notEqual(validateDecimal4Input('10,5', { allowsFraction: false }), null)
+    assert.notEqual(validateDecimal4Input('', { allowsFraction: true }), null)
+    assert.notEqual(validateDecimal4Input('10,12345', { allowsFraction: true }), null)
+    assert.notEqual(validateDecimal4Input('1.000,5', { allowsFraction: true }), null)
+    assert.equal(validateDecimal4Input('10,5', { allowsFraction: true }), null)
+
+    const stockItemsById = new Map([
+        [1, { id: 1, stock_unit_id: 10, allows_fraction: false }],
+        [2, { id: 2, stock_unit_id: 11, allows_fraction: true }],
+    ])
+    const formDot = {
+        product_stock_item_id: '1',
+        product_unit_id: '10',
+        base_output_quantity: '10',
+        note: 'Fractional ingredient BOM',
+        lines: [
+            { component_stock_item_id: '2', unit_id: '11', quantity: '10.5' },
+        ],
+    }
+    const formComma = {
+        ...formDot,
+        lines: [
+            { component_stock_item_id: '2', unit_id: '11', quantity: '10,5' },
+        ],
+    }
+    assert.equal(validateBomForm(formDot, { stockItemsById }).isValid, true)
+    assert.equal(validateBomForm(formComma, { stockItemsById }).isValid, true)
+    const uuid = generateUuidV4()
+    const createPayloadDot = buildBomCreatePayload(formDot, uuid)
+    const createPayloadComma = buildBomCreatePayload(formComma, uuid)
+    assert.deepEqual(createPayloadComma, createPayloadDot)
+    assert.equal(createPayloadComma.base_output_quantity, '10.0000')
+    assert.equal(createPayloadComma.lines[0].quantity, '10.5000')
+    const updatePayload = buildBomUpdatePayload(formComma, 1)
+    assert.equal(updatePayload.base_output_quantity, '10.0000')
+    assert.equal(updatePayload.lines[0].quantity, '10.5000')
 })
 
 test('BOM form validator detects duplicates, self-component, unit mismatch, and whole-unit fraction', () => {

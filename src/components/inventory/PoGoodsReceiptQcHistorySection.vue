@@ -181,7 +181,7 @@ function destLocLabel(rel) {
                                     Snapshot BC: {{ rDetail.customs_document_number_snapshot }}
                                 </span>
                             </div>
-                            <span class="font-mono font-bold text-slate-900 tabular-nums">{{ rDetail.quantity }}</span>
+                            <span class="font-mono font-bold text-slate-900 tabular-nums">{{ formatDetailQuantity(rDetail.quantity) }}</span>
                         </div>
                     </div>
 

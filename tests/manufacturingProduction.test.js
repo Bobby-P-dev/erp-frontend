@@ -17,11 +17,14 @@ import {
 import {
     PRODUCTION_OP_PENDING_PREFIX,
     parseNonNegativeScaledDecimal4,
+    normalizeNonNegativeDecimal4String,
     validateNonNegativeDecimal4Input,
     compareDecimal4,
     resolveWorkOrderCapabilities,
     getWorkOrderCloseBlockers,
     isWorkOrderOutputBelowTarget,
+    summarizeWorkOrderAvailability,
+    resolveWorkOrderActionPlan,
     filterActiveLocationsByType,
     extractPositiveWipAllocations,
     mergeUniqueAllocations,
@@ -88,6 +91,12 @@ test('Sprint 9 constants, closed WO status, and strict can_* capability resoluti
 test('non-negative decimal scale-4 parser and validator respect DECIMAL(18,4) bounds and allows_fraction', () => {
     assert.equal(parseNonNegativeScaledDecimal4('0'), 0n)
     assert.equal(parseNonNegativeScaledDecimal4('0.0000'), 0n)
+    assert.equal(parseNonNegativeScaledDecimal4('0,5'), 5000n)
+    assert.equal(normalizeNonNegativeDecimal4String('0,5'), '0.5000')
+    assert.equal(normalizeNonNegativeDecimal4String('0.5'), '0.5000')
+    assert.notEqual(validateNonNegativeDecimal4Input('0,5', { allowsFraction: false }), null)
+    assert.notEqual(validateNonNegativeDecimal4Input('0,12345', { allowsFraction: true }), null)
+    assert.notEqual(validateNonNegativeDecimal4Input('', { allowsFraction: true }), null)
     assert.equal(parseNonNegativeScaledDecimal4('17.5'), 175000n)
     assert.equal(parseNonNegativeScaledDecimal4('-1'), null)
     assert.equal(parseNonNegativeScaledDecimal4('1.12345'), null)
@@ -322,4 +331,101 @@ test('operational pending storage is isolated from Sprint 8 create pending, bloc
     assert.equal(failed.acquired, false)
     assert.equal(failed.record, null)
     assert.equal(failed.reason, 'storage_failed')
+})
+
+test('availability summary and role-aware action plan adapt cleanly across roles and WO lifecycle without hiding partial actions', () => {
+    assert.equal(summarizeWorkOrderAvailability({
+        lines: [
+            { availability_status: 'comparable', quantity_shortage: '0.0000', quantity_required: '4.0000', quantity_in_wip: '0.0000' },
+        ],
+    }).status, 'sufficient')
+    assert.equal(summarizeWorkOrderAvailability({
+        lines: [
+            { availability_status: 'comparable', quantity_shortage: '2.0000', quantity_required: '10.0000', quantity_in_wip: '0.0000' },
+        ],
+    }).status, 'shortage')
+    assert.equal(summarizeWorkOrderAvailability({
+        lines: [
+            { availability_status: 'not_comparable', quantity_shortage: null, quantity_required: '10.0000' },
+        ],
+    }).status, 'not_comparable')
+
+    const fullCaps = {
+        canUpdate: true,
+        canRelease: true,
+        canCancel: true,
+        canIssueMaterials: true,
+        canPostProductionBatches: true,
+        canReturnMaterials: true,
+        canInspectProduction: true,
+        canPutawayProduction: true,
+        canReverseProduction: true,
+        canClose: true,
+        canReopen: true,
+    }
+
+    // Draft -> Release primary, Edit & Cancel secondary
+    const draftPlan = resolveWorkOrderActionPlan({ status: 'draft' }, fullCaps)
+    assert.equal(draftPlan.primary?.key, 'release')
+    assert.deepEqual(draftPlan.secondary.map((a) => a.key), ['edit', 'cancel'])
+
+    // Freshly released (0 WIP, 0 output) -> Keluarkan Bahan primary
+    const freshReleased = {
+        status: 'released',
+        target_quantity: '10.0000',
+        quantity_produced: '0.0000',
+        quantity_pending_qc: '0.0000',
+        quantity_passed_pending_putaway: '0.0000',
+        lines: [{ quantity_required: '4.0000', quantity_in_wip: '0.0000', quantity_remaining_to_issue: '4.0000' }],
+    }
+    const freshPlan = resolveWorkOrderActionPlan(freshReleased, fullCaps)
+    assert.equal(freshPlan.primary?.key, 'material_issue')
+    assert.equal(freshPlan.secondary.some((a) => a.key === 'production_batch'), true)
+    assert.equal(freshPlan.secondary.some((a) => a.key === 'close'), true)
+
+    // Role-specific operators on freshly released WO
+    const warehousePlan = resolveWorkOrderActionPlan(freshReleased, { ...resolveWorkOrderCapabilities({}), canIssueMaterials: true })
+    assert.equal(warehousePlan.primary?.key, 'material_issue')
+    assert.equal(warehousePlan.secondary.length, 0)
+
+    const prodOperatorPlan = resolveWorkOrderActionPlan(freshReleased, { ...resolveWorkOrderCapabilities({}), canPostProductionBatches: true })
+    assert.equal(prodOperatorPlan.primary?.key, 'production_batch')
+
+    const qcPlan = resolveWorkOrderActionPlan(freshReleased, { ...resolveWorkOrderCapabilities({}), canInspectProduction: true })
+    assert.equal(qcPlan.primary?.key, 'qc_inspect')
+
+    const viewerPlan = resolveWorkOrderActionPlan(freshReleased, resolveWorkOrderCapabilities({}))
+    assert.equal(viewerPlan.primary, null)
+    assert.equal(viewerPlan.secondary.length, 0)
+
+    // Partial WIP (WIP > 0, still remaining to issue) -> Catat Batch primary, Keluarkan Bahan still available in secondary
+    const partialWipWo = {
+        ...freshReleased,
+        lines: [{ quantity_required: '10.0000', quantity_in_wip: '4.0000', quantity_remaining_to_issue: '6.0000' }],
+    }
+    const partialPlan = resolveWorkOrderActionPlan(partialWipWo, fullCaps)
+    assert.equal(partialPlan.primary?.key, 'production_batch')
+    assert.equal(partialPlan.secondary.some((a) => a.key === 'material_issue'), true)
+
+    // Pending QC -> Inspeksi QC primary
+    const pendingQcWo = { ...partialWipWo, quantity_produced: '18.0000', quantity_pending_qc: '18.0000' }
+    assert.equal(resolveWorkOrderActionPlan(pendingQcWo, fullCaps).primary?.key, 'qc_inspect')
+
+    // Pending Putaway -> Putaway Lulus QC primary
+    const pendingPutawayWo = { ...partialWipWo, quantity_produced: '18.0000', quantity_pending_qc: '0.0000', quantity_passed_pending_putaway: '17.0000' }
+    assert.equal(resolveWorkOrderActionPlan(pendingPutawayWo, fullCaps).primary?.key, 'qc_putaway')
+
+    // Reconciled (WIP=0, QC=0, Putaway=0, Produced>0) -> Tutup WO primary
+    const readyToCloseWo = {
+        status: 'released',
+        target_quantity: '25.0000',
+        quantity_produced: '18.0000',
+        quantity_pending_qc: '0.0000',
+        quantity_passed_pending_putaway: '0.0000',
+        lines: [{ quantity_required: '10.0000', quantity_in_wip: '0.0000', quantity_remaining_to_issue: '2.0000' }],
+    }
+    assert.equal(resolveWorkOrderActionPlan(readyToCloseWo, fullCaps).primary?.key, 'close')
+
+    // Closed -> Buka Kembali WO primary
+    assert.equal(resolveWorkOrderActionPlan({ status: 'closed' }, fullCaps).primary?.key, 'reopen')
 })

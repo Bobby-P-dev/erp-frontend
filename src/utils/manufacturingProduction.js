@@ -2,11 +2,13 @@ import {
     parsePositiveSafeId,
     generateUuidV4,
     normalizeUuidV4,
+    normalizeEditableDecimalText,
     parseScaledDecimal4,
     formatScaledDecimal4,
     normalizeDecimal4String,
     validateDecimal4Input,
 } from './manufacturing.js'
+import { formatStockQuantity } from './stockQuantity.js'
 
 const NON_NEGATIVE_DECIMAL_REGEX = /^\d{1,14}(?:\.\d{1,4})?$/
 const SCALE = 10000n
@@ -66,9 +68,9 @@ export const PRODUCTION_LEDGER_SOURCE_TYPES = {
 // --- Exact Non-Negative Decimal Helpers (Scale 4, DECIMAL(18,4)) ---
 
 export function parseNonNegativeScaledDecimal4(value) {
-    const raw = String(value ?? '').trim()
-    if (!NON_NEGATIVE_DECIMAL_REGEX.test(raw)) return null
-    const [whole, frac = ''] = raw.split('.')
+    const normalized = normalizeEditableDecimalText(value)
+    if (normalized === null || !NON_NEGATIVE_DECIMAL_REGEX.test(normalized)) return null
+    const [whole, frac = ''] = normalized.split('.')
     const scaled = BigInt(whole) * SCALE + BigInt(frac.padEnd(4, '0'))
     if (scaled < 0n || scaled > MAX_SCALED) return null
     return scaled
@@ -84,10 +86,11 @@ export function validateNonNegativeDecimal4Input(value, { allowsFraction = true,
     if (raw === '') {
         return `${label} wajib diisi.`
     }
-    if (!NON_NEGATIVE_DECIMAL_REGEX.test(raw)) {
+    const normalized = normalizeEditableDecimalText(raw)
+    if (normalized === null || !NON_NEGATIVE_DECIMAL_REGEX.test(normalized)) {
         return `${label} harus berupa angka nonnegatif dengan maksimal empat desimal.`
     }
-    const scaled = parseNonNegativeScaledDecimal4(raw)
+    const scaled = parseNonNegativeScaledDecimal4(normalized)
     if (scaled === null) {
         return `${label} tidak boleh negatif dan tidak melebihi 99999999999999.9999.`
     }
@@ -141,16 +144,16 @@ export function getWorkOrderCloseBlockers(workOrder) {
         isPositiveDecimal4(line?.quantity_in_wip)
     )
     if (linesWithWip.length > 0) {
-        const codes = linesWithWip.map((l) => `${l.component_item_code} (${l.quantity_in_wip} ${l.unit_code})`).join(', ')
+        const codes = linesWithWip.map((l) => `${l.component_item_code} (${formatStockQuantity(l.quantity_in_wip, l.unit_code || '')})`).join(', ')
         blockers.push(`Masih ada alokasi bahan tersisa di WIP yang belum dikonsumsi atau dikembalikan: ${codes}.`)
     }
 
     if (isPositiveDecimal4(workOrder.quantity_pending_qc)) {
-        blockers.push(`Masih ada ${workOrder.quantity_pending_qc} ${workOrder.product_unit_code || ''} hasil produksi menunggu inspeksi QC.`)
+        blockers.push(`Masih ada ${formatStockQuantity(workOrder.quantity_pending_qc, workOrder.product_unit_code || '')} hasil produksi menunggu inspeksi QC.`)
     }
 
     if (isPositiveDecimal4(workOrder.quantity_passed_pending_putaway)) {
-        blockers.push(`Masih ada ${workOrder.quantity_passed_pending_putaway} ${workOrder.product_unit_code || ''} hasil lulus QC menunggu putaway ke Barang Jadi.`)
+        blockers.push(`Masih ada ${formatStockQuantity(workOrder.quantity_passed_pending_putaway, workOrder.product_unit_code || '')} hasil lulus QC menunggu putaway ke Barang Jadi.`)
     }
 
     return blockers
@@ -159,6 +162,136 @@ export function getWorkOrderCloseBlockers(workOrder) {
 export function isWorkOrderOutputBelowTarget(workOrder) {
     if (!workOrder || typeof workOrder !== 'object') return false
     return compareDecimal4(workOrder.quantity_produced ?? '0.0000', workOrder.target_quantity ?? '0.0000') < 0
+}
+
+export function summarizeWorkOrderAvailability(workOrder) {
+    const lines = Array.isArray(workOrder?.lines) ? workOrder.lines : []
+    let shortageCount = 0
+    let notComparableCount = 0
+    let wipLineCount = 0
+    let remainingToIssueCount = 0
+
+    for (const line of lines) {
+        if (line?.availability_status === 'not_comparable') {
+            notComparableCount += 1
+        } else if (line?.availability_status === 'comparable' && isPositiveDecimal4(line?.quantity_shortage)) {
+            shortageCount += 1
+        }
+        if (isPositiveDecimal4(line?.quantity_in_wip)) {
+            wipLineCount += 1
+        }
+        if (isPositiveDecimal4(line?.quantity_remaining_to_issue ?? line?.quantity_required)) {
+            remainingToIssueCount += 1
+        }
+    }
+
+    let status = 'sufficient'
+    if (lines.length === 0) {
+        status = 'empty'
+    } else if (notComparableCount > 0 && shortageCount > 0) {
+        status = 'mixed'
+    } else if (notComparableCount > 0) {
+        status = 'not_comparable'
+    } else if (shortageCount > 0) {
+        status = 'shortage'
+    }
+
+    return {
+        status,
+        totalLines: lines.length,
+        shortageCount,
+        notComparableCount,
+        wipLineCount,
+        remainingToIssueCount,
+    }
+}
+
+export function resolveWorkOrderActionPlan(workOrder, capabilitiesInput = null) {
+    if (!workOrder || typeof workOrder !== 'object') {
+        return { primary: null, secondary: [] }
+    }
+    const caps = capabilitiesInput || resolveWorkOrderCapabilities(workOrder)
+    const status = workOrder.status
+
+    if (status === 'draft') {
+        const actions = []
+        if (caps.canRelease) {
+            actions.push({ key: 'release', label: 'Rilis Work Order', testId: 'wo-open-release-btn', kind: 'draft', action: 'release', variant: 'emerald' })
+        }
+        if (caps.canUpdate) {
+            actions.push({ key: 'edit', label: 'Ubah Draft', testId: 'wo-edit-btn', kind: 'draft', action: 'edit', variant: 'neutral' })
+        }
+        if (caps.canCancel) {
+            actions.push({ key: 'cancel', label: 'Batalkan Draft', testId: 'wo-open-cancel-btn', kind: 'draft', action: 'cancel', variant: 'danger' })
+        }
+        return { primary: actions[0] || null, secondary: actions.slice(1) }
+    }
+
+    if (status === 'closed') {
+        const actions = []
+        if (caps.canReopen) {
+            actions.push({ key: 'reopen', label: 'Buka Kembali WO', testId: 'wo-op-open-reopen-btn', kind: 'operation', action: 'reopen', variant: 'amber' })
+        }
+        return { primary: actions[0] || null, secondary: actions.slice(1) }
+    }
+
+    if (status !== 'released') {
+        return { primary: null, secondary: [] }
+    }
+
+    const availableByKey = {}
+    const orderedKeys = []
+    const register = (item) => {
+        availableByKey[item.key] = item
+        orderedKeys.push(item.key)
+    }
+
+    if (caps.canIssueMaterials) {
+        register({ key: 'material_issue', label: 'Keluarkan Bahan', testId: 'wo-op-open-issue-btn', kind: 'operation', action: 'material_issue', variant: 'primary' })
+    }
+    if (caps.canPostProductionBatches) {
+        register({ key: 'production_batch', label: 'Catat Batch Produksi', testId: 'wo-op-open-batch-btn', kind: 'operation', action: 'production_batch', variant: 'emerald' })
+    }
+    if (caps.canInspectProduction) {
+        register({ key: 'qc_inspect', label: 'Inspeksi QC', testId: 'wo-op-go-qc-btn', kind: 'navigate_production', action: 'qc_result', variant: 'indigo' })
+    }
+    if (caps.canPutawayProduction) {
+        register({ key: 'qc_putaway', label: 'Putaway Lulus QC', testId: 'wo-op-go-putaway-btn', kind: 'navigate_production', action: 'putaway', variant: 'emerald' })
+    }
+    if (caps.canReturnMaterials) {
+        register({ key: 'material_return', label: 'Kembalikan Bahan WIP', testId: 'wo-op-open-return-btn', kind: 'operation', action: 'material_return', variant: 'neutral' })
+    }
+    if (caps.canClose) {
+        register({ key: 'close', label: 'Tutup WO', testId: 'wo-op-open-close-btn', kind: 'operation', action: 'close', variant: 'blue' })
+    }
+
+    if (orderedKeys.length === 0) {
+        return { primary: null, secondary: [] }
+    }
+
+    const hasPendingQc = isPositiveDecimal4(workOrder.quantity_pending_qc)
+    const hasPendingPutaway = isPositiveDecimal4(workOrder.quantity_passed_pending_putaway)
+    const avail = summarizeWorkOrderAvailability(workOrder)
+    const readyToClose = getWorkOrderCloseBlockers(workOrder).length === 0
+
+    let primaryKey = null
+    if (readyToClose && availableByKey.close) {
+        primaryKey = 'close'
+    } else if (hasPendingQc && availableByKey.qc_inspect) {
+        primaryKey = 'qc_inspect'
+    } else if (hasPendingPutaway && availableByKey.qc_putaway) {
+        primaryKey = 'qc_putaway'
+    } else if (avail.wipLineCount > 0 && availableByKey.production_batch) {
+        primaryKey = 'production_batch'
+    } else if (avail.remainingToIssueCount > 0 && availableByKey.material_issue) {
+        primaryKey = 'material_issue'
+    } else {
+        primaryKey = orderedKeys[0]
+    }
+
+    const primary = availableByKey[primaryKey]
+    const secondary = orderedKeys.filter((k) => k !== primaryKey).map((k) => availableByKey[k])
+    return { primary, secondary }
 }
 
 // --- Location & Allocation Helpers ---
@@ -359,7 +492,7 @@ export function validateProductionBatchForm(form, { allocationsById = new Map(),
         if (qtyErr) {
             rowErr.quantity = qtyErr
         } else if (alloc && compareDecimal4(line.quantity, alloc.wip_quantity_remaining) > 0) {
-            rowErr.quantity = `Kuantitas konsumsi melebihi sisa alokasi WIP (${alloc.wip_quantity_remaining} ${alloc.unit_code || ''}).`
+            rowErr.quantity = `Kuantitas konsumsi melebihi sisa alokasi WIP (${formatStockQuantity(alloc.wip_quantity_remaining, alloc.unit_code || '')}).`
         }
 
         if (Object.keys(rowErr).length > 0) {
@@ -433,7 +566,7 @@ export function validateMaterialReturnForm(form, { allocationsById = new Map(), 
         if (qtyErr) {
             rowErr.quantity = qtyErr
         } else if (alloc && compareDecimal4(line.quantity, alloc.wip_quantity_remaining) > 0) {
-            rowErr.quantity = `Kuantitas pengembalian melebihi sisa alokasi WIP (${alloc.wip_quantity_remaining} ${alloc.unit_code || ''}).`
+            rowErr.quantity = `Kuantitas pengembalian melebihi sisa alokasi WIP (${formatStockQuantity(alloc.wip_quantity_remaining, alloc.unit_code || '')}).`
         }
 
         if (Object.keys(rowErr).length > 0) {
@@ -483,8 +616,8 @@ export function validateProductionQcResultForm(form, { batchOutputQuantity, prod
 
     if (passScaled !== null && failScaled !== null && expectedScaled !== null) {
         if (passScaled + failScaled !== expectedScaled) {
-            const totalText = formatScaledDecimal4(passScaled + failScaled)
-            const expectedText = formatScaledDecimal4(expectedScaled)
+            const totalText = formatStockQuantity(formatScaledDecimal4(passScaled + failScaled))
+            const expectedText = formatStockQuantity(formatScaledDecimal4(expectedScaled))
             fieldErrors.passed_quantity = `Jumlah lulus + gagal (${totalText}) harus sama persis dengan output batch (${expectedText}).`
         }
     }
@@ -532,7 +665,7 @@ export function validateProductionPutawayForm(form, { maxPendingPutaway = null, 
     if (qtyErr) {
         fieldErrors.quantity = qtyErr
     } else if (maxPendingPutaway !== null && maxPendingPutaway !== undefined && compareDecimal4(form.quantity, maxPendingPutaway) > 0) {
-        fieldErrors.quantity = `Kuantitas putaway melebihi sisa hasil lulus QC (${maxPendingPutaway}).`
+        fieldErrors.quantity = `Kuantitas putaway melebihi sisa hasil lulus QC (${formatStockQuantity(maxPendingPutaway)}).`
     }
 
     return {

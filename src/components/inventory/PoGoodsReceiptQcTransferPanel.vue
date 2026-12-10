@@ -451,7 +451,7 @@ function handleReloadLocationsAndDetail() {
                             :value="rowQuantities[detail.id] ?? ''"
                             type="text"
                             inputmode="decimal"
-                            :placeholder="`Maks ${detail.quantity_receiving_held}`"
+                            :placeholder="`Maks ${formatDetailQuantity(detail.quantity_receiving_held)}`"
                             :disabled="submitting || Boolean(pendingSnapshot)"
                             class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-right font-mono text-sm text-slate-900 focus:border-[#014BAA] focus:outline-none focus:ring-2 focus:ring-[#014BAA]/20 disabled:bg-slate-100"
                             @input="setRowQuantity(detail.id, $event.target.value)"

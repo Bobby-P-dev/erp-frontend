@@ -10,6 +10,7 @@ import {
 import { extractApiError } from '../../../services/stockInventoryServices.js'
 import {
     generateUuidV4,
+    formatEditableDecimal,
     validateBomForm,
     buildBomCreatePayload,
     buildBomUpdatePayload,
@@ -174,13 +175,13 @@ function hydrateForm() {
         form.value = {
             product_stock_item_id: String(props.editingBom.product_stock_item_id ?? ''),
             product_unit_id: String(props.editingBom.product_unit_id ?? ''),
-            base_output_quantity: String(props.editingBom.base_output_quantity ?? ''),
+            base_output_quantity: formatEditableDecimal(props.editingBom.base_output_quantity),
             note: props.editingBom.note ?? '',
             lines: (props.editingBom.lines || []).length > 0
                 ? props.editingBom.lines.map((line) => ({
                     component_stock_item_id: String(line.component_stock_item_id ?? ''),
                     unit_id: String(line.unit_id ?? ''),
-                    quantity: String(line.quantity ?? ''),
+                    quantity: formatEditableDecimal(line.quantity),
                 }))
                 : [{ component_stock_item_id: '', unit_id: '', quantity: '' }],
         }
@@ -620,7 +621,7 @@ async function handleSubmit() {
                                 v-model="form.base_output_quantity"
                                 type="text"
                                 inputmode="decimal"
-                                placeholder="Contoh: 10.0000"
+                                :placeholder="selectedProduct?.allows_fraction ? 'Contoh: 10 atau 2,5' : 'Contoh: 10'"
                                 class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-blue-600 focus:outline-none"
                                 data-testid="bom-base-output-input"
                             />
@@ -691,7 +692,7 @@ async function handleSubmit() {
                                         v-model="line.quantity"
                                         type="text"
                                         inputmode="decimal"
-                                        placeholder="4.0000"
+                                        :placeholder="stockItemsById.get(parsePositiveSafeId(line.component_stock_item_id))?.allows_fraction ? 'Contoh: 4 atau 2,5' : 'Contoh: 4'"
                                         class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm tabular-nums"
                                         :data-testid="`bom-line-qty-${idx}`"
                                     />

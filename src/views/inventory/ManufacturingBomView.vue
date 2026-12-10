@@ -18,6 +18,7 @@ import {
     listCatalogStockItems,
 } from '../../services/manufacturingServices.js'
 import { extractApiError } from '../../services/stockInventoryServices.js'
+import { formatStockQuantity } from '../../utils/stockQuantity.js'
 import {
     getBomStatusMeta,
     loadPendingCreate,
@@ -483,8 +484,8 @@ onBeforeUnmount(() => {
                                 <div class="text-xs text-slate-500">{{ row.product_stock_item?.item?.name || '-' }}</div>
                             </td>
                             <td class="px-4 py-3 font-medium text-slate-800">Rev #{{ row.revision }}</td>
-                            <td class="px-4 py-3 text-right tabular-nums text-slate-800">
-                                {{ row.base_output_quantity }} {{ row.product_unit?.code || '' }}
+                            <td class="px-4 py-3 text-right tabular-nums text-slate-800" :data-testid="`bom-row-base-qty-${row.id}`">
+                                {{ formatStockQuantity(row.base_output_quantity, row.product_unit?.code || '') }}
                             </td>
                             <td class="px-4 py-3">
                                 <span :class="['inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium', getBomStatusMeta(row.status).badgeClass]">

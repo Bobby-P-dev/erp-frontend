@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { MapPin, Plus, Warehouse } from '@lucide/vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
+import WarehouseEmployeeAssignmentsDialog from '@/components/inventory/stock/WarehouseEmployeeAssignmentsDialog.vue'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { useAuthStore } from '@/stores/auth.js'
 import { searchCompanies } from '@/services/companyServices.js'
@@ -41,9 +42,10 @@ const receivingError = ref('')
 const destinationError = ref('')
 const notice = ref('')
 const editor = ref(null)
+const assignmentOpen = ref(false)
 const editorError = ref('')
 const editorFieldErrors = ref({})
-const busy = computed(() => masterSaving.value || destinationSaving.value || Boolean(editor.value))
+const busy = computed(() => masterSaving.value || destinationSaving.value || Boolean(editor.value) || assignmentOpen.value)
 const activeWarehouses = computed(() => warehouses.value.filter((warehouse) => warehouse.is_active))
 const selectedWarehouse = computed(() => warehouses.value.find((warehouse) => warehouse.id === warehouseId.value))
 const selectedCompanyName = computed(() => companies.value.find((company) => company.id === companyId.value)?.name
@@ -288,6 +290,15 @@ async function submitDestination(clear = false) {
                             <BaseButton v-if="canManage" variant="ghost" size="xs" :aria-label="'Ubah gudang ' + warehouse.name" :disabled="busy" @click="openEditor('warehouse', warehouse)">Ubah</BaseButton>
                         </li>
                     </ul>
+                    <div v-if="canManage && selectedWarehouse" class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 p-4">
+                        <div class="min-w-0">
+                            <h3 class="text-sm font-semibold text-slate-900">Penugasan Pegawai</h3>
+                            <p class="mt-1 wrap-anywhere text-xs text-slate-600">{{ selectedWarehouse.name }}</p>
+                        </div>
+                        <BaseButton variant="secondary" size="sm" :disabled="busy" @click="assignmentOpen = true">
+                            Kelola Penugasan
+                        </BaseButton>
+                    </div>
                 </section>
 
                 <section class="rounded-2xl border border-slate-200 bg-white" aria-labelledby="locations-heading">
@@ -315,6 +326,14 @@ async function submitDestination(clear = false) {
                 </section>
             </div>
         </template>
+
+        <WarehouseEmployeeAssignmentsDialog
+            v-if="canManage && assignmentOpen && selectedWarehouse"
+            :company-id="companyId"
+            :warehouse="selectedWarehouse"
+            @close="assignmentOpen = false"
+            @saved="assignmentOpen = false; notice = 'Penugasan pegawai tersimpan.'"
+        />
 
         <Dialog :open="Boolean(editor)" @update:open="(open) => { if (!open && !masterSaving) editor = null }">
             <DialogContent v-if="editor" class="max-h-[90dvh] overflow-y-auto p-5 sm:max-w-md">

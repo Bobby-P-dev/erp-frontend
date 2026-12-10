@@ -1,5 +1,6 @@
 const UUID_V4_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const POSITIVE_DECIMAL_REGEX = /^\d{1,14}(?:\.\d{1,4})?$/
+const EDITABLE_DECIMAL_REGEX = /^\d{1,14}(?:[.,]\d{1,4})?$/
 const SCALE = 10000n
 const MAX_SCALED = 999999999999999999n // 99999999999999.9999
 
@@ -58,10 +59,28 @@ export function normalizeUuidV4(value) {
     return UUID_V4_REGEX.test(clean) ? clean : null
 }
 
-export function parseScaledDecimal4(value) {
+export function normalizeEditableDecimalText(value) {
     const raw = String(value ?? '').trim()
-    if (!POSITIVE_DECIMAL_REGEX.test(raw)) return null
-    const [whole, frac = ''] = raw.split('.')
+    if (!EDITABLE_DECIMAL_REGEX.test(raw)) return null
+    return raw.includes(',') ? raw.replace(',', '.') : raw
+}
+
+export function formatEditableDecimal(value) {
+    if (value === null || value === undefined) return ''
+    const raw = String(value).trim()
+    if (raw === '') return ''
+    const normalized = normalizeEditableDecimalText(raw)
+    if (normalized === null) return raw
+    const [rawWhole, rawFrac = ''] = normalized.split('.')
+    const whole = rawWhole.replace(/^0+(?=\d)/, '') || '0'
+    const frac = rawFrac.replace(/0+$/, '')
+    return frac ? `${whole},${frac}` : whole
+}
+
+export function parseScaledDecimal4(value) {
+    const normalized = normalizeEditableDecimalText(value)
+    if (normalized === null || !POSITIVE_DECIMAL_REGEX.test(normalized)) return null
+    const [whole, frac = ''] = normalized.split('.')
     const scaled = BigInt(whole) * SCALE + BigInt(frac.padEnd(4, '0'))
     if (scaled <= 0n || scaled > MAX_SCALED) return null
     return scaled
@@ -84,10 +103,11 @@ export function validateDecimal4Input(value, { allowsFraction = true, label = 'K
     if (raw === '') {
         return `${label} wajib diisi.`
     }
-    if (!POSITIVE_DECIMAL_REGEX.test(raw)) {
+    const normalized = normalizeEditableDecimalText(raw)
+    if (normalized === null || !POSITIVE_DECIMAL_REGEX.test(normalized)) {
         return `${label} harus berupa angka positif dengan maksimal empat desimal.`
     }
-    const scaled = parseScaledDecimal4(raw)
+    const scaled = parseScaledDecimal4(normalized)
     if (scaled === null) {
         return `${label} harus lebih besar dari 0 dan tidak melebihi 99999999999999.9999.`
     }

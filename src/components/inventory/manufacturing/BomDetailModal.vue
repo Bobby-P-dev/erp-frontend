@@ -7,6 +7,7 @@ import {
     retireManufacturingBom,
 } from '../../../services/manufacturingServices.js'
 import { extractApiError } from '../../../services/stockInventoryServices.js'
+import { formatStockQuantity } from '../../../utils/stockQuantity.js'
 import { getBomStatusMeta, isUnknownManufacturingOutcome } from '../../../utils/manufacturing.js'
 import { showSuccess, showError } from '../../../utils/swal.js'
 
@@ -249,8 +250,8 @@ async function confirmRetire() {
                 <div class="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50/60 p-4 text-sm sm:grid-cols-3">
                     <div>
                         <p class="text-xs text-slate-500">Kuantitas Dasar Keluaran</p>
-                        <p class="mt-0.5 font-semibold tabular-nums text-slate-900">
-                            {{ bom.base_output_quantity }} {{ bom.product_unit?.code || '' }}
+                        <p class="mt-0.5 font-semibold tabular-nums text-slate-900" data-testid="bom-detail-base-qty">
+                            {{ formatStockQuantity(bom.base_output_quantity, bom.product_unit?.code || '') }}
                         </p>
                     </div>
                     <div>
@@ -352,7 +353,7 @@ async function confirmRetire() {
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-100 bg-white">
-                                <tr v-for="line in bom.lines || []" :key="line.id">
+                                <tr v-for="(line, idx) in bom.lines || []" :key="line.id">
                                     <td class="px-4 py-2.5">
                                         <div class="font-medium text-slate-900">{{ line.component_stock_item?.item?.code || `#${line.component_stock_item_id}` }}</div>
                                         <div class="text-xs text-slate-500">
@@ -360,8 +361,8 @@ async function confirmRetire() {
                                             <span v-if="line.component_stock_item?.item?.deleted_at" class="ml-1 rounded bg-rose-50 px-1.5 py-0.5 text-[11px] text-rose-700">Dihapus</span>
                                         </div>
                                     </td>
-                                    <td class="px-4 py-2.5 text-right font-medium tabular-nums text-slate-900">{{ line.quantity }}</td>
-                                    <td class="px-4 py-2.5 text-slate-700">{{ line.unit?.code || '-' }}</td>
+                                    <td class="px-4 py-2.5 text-right font-medium tabular-nums text-slate-900" :data-testid="`bom-detail-line-qty-${idx}`">{{ formatStockQuantity(line.quantity) }}</td>
+                                    <td class="px-4 py-2.5 text-slate-700" :data-testid="`bom-detail-line-unit-${idx}`">{{ line.unit?.code || '-' }}</td>
                                 </tr>
                             </tbody>
                         </table>

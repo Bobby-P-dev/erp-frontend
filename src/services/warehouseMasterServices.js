@@ -5,6 +5,7 @@ export const warehouseMasterPermissions = ['warehouse-master.read', 'warehouse-m
 const companyPath = (company) => `/api/v1/inventory/companies/${company}`
 const warehousesPath = (company) => `${companyPath(company)}/warehouses`
 const locationsPath = (company, warehouse) => `${warehousesPath(company)}/${warehouse}/locations`
+const assignmentsPath = (company, warehouse) => `${warehousesPath(company)}/${warehouse}/employee-assignments`
 const receivingPath = (company) => `${companyPath(company)}/default-receiving-destination`
 
 export async function listWarehouses(company) {
@@ -27,6 +28,18 @@ export async function saveWarehouse(company, id, payload) {
 export async function saveWarehouseLocation(company, warehouse, id, payload) {
     const path = locationsPath(company, warehouse)
     return id ? api.patch(`${path}/${id}`, payload) : api.post(path, payload)
+}
+
+export async function listWarehouseEmployeeAssignments(company, warehouse) {
+    const { data } = await api.get(assignmentsPath(company, warehouse))
+    return data.data
+}
+
+export async function saveWarehouseEmployeeAssignments(company, warehouse, employeeIds, expectedEmployeeIds) {
+    return api.put(assignmentsPath(company, warehouse), {
+        employee_ids: employeeIds,
+        expected_employee_ids: expectedEmployeeIds,
+    })
 }
 
 export async function getReceivingDestination(company) {

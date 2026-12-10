@@ -6,6 +6,7 @@ import {
 } from '../../services/inventoryServices.js'
 import { showDirectPurchase } from '../../services/directPurchaseServices.js'
 import { uploadFile } from '../../services/fileServices.js'
+import { formatStockQuantity } from '../../utils/stockQuantity.js'
 import { showSuccess, showError, showConfirm } from '../../utils/swal.js'
 import {
     Boxes,
@@ -585,10 +586,10 @@ onMounted(() => {
                                     <!-- Status Pesanan (Dipesan, Diterima, Sisa) -->
                                     <td class="py-3 px-3 text-center font-mono text-[11px]">
                                         <div class="text-slate-700 font-medium">
-                                            Dipesan: {{ item.quantity_ordered }}
+                                            Dipesan: {{ formatStockQuantity(item.quantity_ordered) }}
                                         </div>
                                         <div class="text-slate-400 text-[10px]">
-                                            Sudah: {{ item.already_accepted }} | Sisa: <strong class="text-blue-600">{{ item.remaining_receivable }}</strong>
+                                            Sudah: {{ formatStockQuantity(item.already_accepted) }} | Sisa: <strong class="text-blue-600">{{ formatStockQuantity(item.remaining_receivable) }}</strong>
                                         </div>
                                     </td>
 

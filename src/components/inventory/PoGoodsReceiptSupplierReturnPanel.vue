@@ -1444,7 +1444,7 @@ onBeforeUnmount(() => {
                                             :disabled="isLockedRecovery || submitting || isRowConflictingLocation(c)"
                                             :aria-invalid="Boolean(getLineClientError(c.goods_receipt_qc_result_line_id))"
                                             :aria-describedby="getLineClientError(c.goods_receipt_qc_result_line_id) ? `sr-qty-err-${c.goods_receipt_qc_result_line_id}` : undefined"
-                                            placeholder="0.0000"
+                                            placeholder="0"
                                             class="w-28 rounded-lg border px-2.5 py-1.5 text-right text-xs tabular-nums focus:outline-none focus:ring-2"
                                             :class="getLineClientError(c.goods_receipt_qc_result_line_id)
                                                 ? 'border-rose-400 bg-rose-50/40 focus:border-rose-500 focus:ring-rose-200'
@@ -1541,7 +1541,7 @@ onBeforeUnmount(() => {
                                     :value="getRowQtyValue(c)"
                                     :disabled="isLockedRecovery || submitting || isRowConflictingLocation(c)"
                                     :aria-invalid="Boolean(getLineClientError(c.goods_receipt_qc_result_line_id))"
-                                    placeholder="0.0000"
+                                    placeholder="0"
                                     class="min-h-[44px] flex-1 rounded-xl border px-3 py-2 text-sm tabular-nums focus:outline-none focus:ring-2"
                                     :class="getLineClientError(c.goods_receipt_qc_result_line_id)
                                         ? 'border-rose-400 bg-rose-50/40 focus:border-rose-500 focus:ring-rose-200'

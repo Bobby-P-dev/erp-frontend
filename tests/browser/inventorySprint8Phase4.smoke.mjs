@@ -191,6 +191,60 @@ function createMockState() {
         setHoldNextBomPostGate: (gate) => { holdNextBomPostGate = gate },
         setHoldNextWoPostGate: (gate) => { holdNextWoPostGate = gate },
         setHoldNextBomPage2Gate: (gate) => { holdNextBomPage2Gate = gate },
+        seedLegacyScale4Bom(companyId = 1) {
+            const items = stockItemsByCompany[companyId] || []
+            const prod = items[0]
+            const fracItem = items.find((i) => i.allows_fraction) || items[1] || prod
+            const bomId = nextBomId++
+            const bom = {
+                id: bomId,
+                company_id: companyId,
+                product_stock_item_id: prod.id,
+                product_stock_item: prod,
+                product_unit_id: prod.stock_unit_id,
+                product_unit: prod.stock_unit,
+                revision: 99,
+                base_output_quantity: '10.0000',
+                status: 'retired',
+                version: 3,
+                note: 'BOM lama skala empat',
+                client_request_id: '00000000-0000-4000-8000-000000009999',
+                created_by_user: { id: 103, name: 'Super Admin' },
+                activated_by_user: { id: 103, name: 'Super Admin' },
+                retired_by_user: { id: 103, name: 'Super Admin' },
+                lines: [
+                    {
+                        id: nextBomLineId++,
+                        bom_id: bomId,
+                        component_stock_item_id: fracItem.id,
+                        component_stock_item: fracItem,
+                        unit_id: fracItem.stock_unit_id,
+                        unit: fracItem.stock_unit,
+                        quantity: '10.0000',
+                    },
+                    {
+                        id: nextBomLineId++,
+                        bom_id: bomId,
+                        component_stock_item_id: fracItem.id,
+                        component_stock_item: fracItem,
+                        unit_id: fracItem.stock_unit_id,
+                        unit: fracItem.stock_unit,
+                        quantity: '10.0500',
+                    },
+                    {
+                        id: nextBomLineId++,
+                        bom_id: bomId,
+                        component_stock_item_id: fracItem.id,
+                        component_stock_item: fracItem,
+                        unit_id: fracItem.stock_unit_id,
+                        unit: fracItem.stock_unit,
+                        quantity: '0.0001',
+                    },
+                ],
+            }
+            boms.push(bom)
+            return bom
+        },
         seedActiveBomsForCompany(companyId, count) {
             const prod = (stockItemsByCompany[companyId] || [])[0]
             for (let i = 1; i <= count; i++) {
@@ -402,6 +456,28 @@ function createMockState() {
                 const bom = boms.find((b) => b.company_id === companyId && b.id === bomId)
                 if (!bom) return { status: 404, data: { message: 'Dokumen BOM tidak ditemukan.' } }
                 if (method === 'GET' && !action) return { status: 200, data: { data: bom } }
+                if (method === 'PATCH' && !action) {
+                    if (Number(body.expected_version) !== bom.version) {
+                        return { status: 409, data: { message: 'Versi BOM berubah.' } }
+                    }
+                    const items = stockItemsByCompany[companyId] || []
+                    bom.base_output_quantity = body.base_output_quantity
+                    bom.note = body.note ?? null
+                    bom.lines = (body.lines || []).map((l) => {
+                        const comp = items.find((i) => i.id === Number(l.component_stock_item_id))
+                        return {
+                            id: nextBomLineId++,
+                            bom_id: bom.id,
+                            component_stock_item_id: comp.id,
+                            component_stock_item: comp,
+                            unit_id: comp.stock_unit_id,
+                            unit: comp.stock_unit,
+                            quantity: l.quantity,
+                        }
+                    })
+                    bom.version += 1
+                    return { status: 200, data: { data: bom } }
+                }
                 if (method === 'POST' && action === '/activate') {
                     const currentActive = boms.find((b) => b.company_id === companyId && b.product_stock_item_id === bom.product_stock_item_id && b.status === 'active') || null
                     if ((currentActive?.id ?? null) !== (body.expected_active_bom_id ?? null)) {
@@ -673,6 +749,17 @@ async function run() {
         await page.click('[data-testid="bom-submit-btn"]')
         await page.waitForSelector('[data-testid="bom-detail-modal"]')
         assert.equal((await page.textContent('[data-testid="bom-detail-status"]')).trim(), 'Draft')
+        // Verify canonical API payload stays scale-4 while list & detail render readable quantities
+        const rev1Payload = mockState.bomCreateRequests.at(-1).payload
+        assert.equal(rev1Payload.base_output_quantity, '10.0000')
+        assert.equal(rev1Payload.lines[0].quantity, '4.0000')
+        assert.equal(rev1Payload.lines[1].quantity, '20.0000')
+        assert.equal((await page.textContent('[data-testid="bom-detail-base-qty"]')).trim(), '10 PCS')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-qty-0"]')).trim(), '4')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-unit-0"]')).trim(), 'KG')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-qty-1"]')).trim(), '20')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-unit-1"]')).trim(), 'PCS')
+        assert.equal((await page.textContent('[data-testid="bom-row-base-qty-1"]')).trim(), '10 PCS')
 
         // Activate Rev 1 (expected_active_bom_id = null)
         await page.click('[data-testid="bom-open-activate-btn"]')
@@ -685,20 +772,37 @@ async function run() {
         await page.waitForSelector('[data-testid="wo-create-btn"]')
         await page.click('[data-testid="wo-create-btn"]')
         await page.waitForSelector('[data-testid="wo-bom-select"]')
+        // Focused regression: WO create form BOM dropdown, summary, and target placeholder use readable Indonesian format
+        const bomOption1Text = (await page.textContent('[data-testid="wo-bom-select"] option[value="1"]')).trim()
+        assert.match(bomOption1Text, /Rev #1 \(Dasar 10 PCS\)/)
+        assert.equal(bomOption1Text.includes('10.0000'), false)
         await page.selectOption('[data-testid="wo-bom-select"]', '1')
+        const bomSummaryText = (await page.textContent('[data-testid="wo-selected-bom-base-qty"]')).trim()
+        assert.match(bomSummaryText, /Kuantitas dasar BOM: 10 PCS/)
+        assert.equal(bomSummaryText.includes('10.0000'), false)
+        const targetPlaceholder = await page.getAttribute('[data-testid="wo-target-input"]', 'placeholder')
+        assert.equal(targetPlaceholder, 'Contoh: 25')
+
         await page.selectOption('[data-testid="wo-warehouse-select"]', '1')
         await page.fill('[data-testid="wo-target-input"]', '25')
         await page.click('[data-testid="wo-submit-btn"]')
         await page.waitForSelector('[data-testid="wo-detail-modal"]')
 
-        assert.match(await page.textContent('[data-testid="wo-line-required-0"]'), /10\.0000/)
-        assert.match(await page.textContent('[data-testid="wo-line-available-0"]'), /8\.0000/)
-        assert.match(await page.textContent('[data-testid="wo-line-shortage-0"]'), /2\.0000/)
-        assert.match(await page.textContent('[data-testid="wo-line-required-1"]'), /50\.0000/)
-        assert.match(await page.textContent('[data-testid="wo-line-available-1"]'), /60\.0000/)
-        assert.match(await page.textContent('[data-testid="wo-line-shortage-1"]'), /0\.0000/)
-        await page.waitForSelector('[data-testid="wo-stock-info-notice"]')
+        assert.equal(mockState.woCreateRequests.at(-1).payload.target_quantity, '25.0000')
+        assert.equal((await page.textContent('[data-testid="wo-detail-target"]')).trim(), '25 PCS')
+        assert.equal((await page.textContent('[data-testid="wo-detail-bom-rev"]')).trim(), 'Rev #1 (Dasar 10 PCS)')
+        assert.equal((await page.textContent('[data-testid="wo-row-target-1"]')).trim(), '25 PCS')
         await page.waitForSelector('[data-testid="wo-shortage-notice"]')
+        // Switch to Bahan tab to inspect per-line requirements, availability, shortage, and stock info notice
+        await page.click('[data-testid="wo-tab-materials"]')
+        await page.waitForSelector('[data-testid="wo-panel-materials"]')
+        await page.waitForSelector('[data-testid="wo-stock-info-notice"]')
+        assert.equal((await page.textContent('[data-testid="wo-line-required-0"]')).trim(), '10 KG')
+        assert.equal((await page.textContent('[data-testid="wo-line-available-0"]')).trim(), '8 KG')
+        assert.equal((await page.textContent('[data-testid="wo-line-shortage-0"]')).trim(), '2 KG')
+        assert.equal((await page.textContent('[data-testid="wo-line-required-1"]')).trim(), '50 PCS')
+        assert.equal((await page.textContent('[data-testid="wo-line-available-1"]')).trim(), '60 PCS')
+        assert.equal((await page.textContent('[data-testid="wo-line-shortage-1"]')).trim(), '0 PCS')
 
         // Release WO despite 2.0000 kg shortage
         await page.click('[data-testid="wo-open-release-btn"]')
@@ -762,6 +866,8 @@ async function run() {
         await page.click('[data-testid="wo-detail-btn-1"]')
         await page.waitForSelector('[data-testid="wo-not-comparable-notice"]')
         assert.match(await page.textContent('[data-testid="wo-detail-bom-rev"]'), /Rev #1/)
+        await page.click('[data-testid="wo-tab-materials"]')
+        await page.waitForSelector('[data-testid="wo-line-status-0"]')
         assert.match(await page.textContent('[data-testid="wo-line-status-0"]'), /Tidak dapat dibandingkan/)
 
         // Test Create WO uncertain outcome (503) -> refresh + second tab recovery with EXACT same UUID!
@@ -1229,6 +1335,66 @@ async function run() {
         assert.equal(new Set(mockState.bomCreateRequests.slice(bomReqStartIdx).map((r) => r.client_request_id)).size, 1)
         assert.equal(mockState.boms.length, bomCountBeforeP22Replay + 1)
         assert.equal(await page.evaluate(() => localStorage.getItem('inventory.manufacturing.pendingCreate.v1:u103:c1:bom')), null)
+        await page.click('[aria-label="Tutup detail BOM"]')
+
+        // --- BOM readable quantity display regression: fractional ingredient (allows_fraction=true) with comma input + edit + legacy scale-4 BOM ---
+        await page.click('[data-testid="bom-create-btn"]')
+        await page.waitForSelector('[data-testid="bom-product-select"]')
+        await page.selectOption('[data-testid="bom-product-select"]', '10')
+        assert.equal(await page.getAttribute('[data-testid="bom-base-output-input"]', 'placeholder'), 'Contoh: 10')
+        await page.fill('[data-testid="bom-base-output-input"]', '10')
+        await page.selectOption('[data-testid="bom-line-item-0"]', '11') // RM-A (KG, allows_fraction: true)
+        await page.fill('[data-testid="bom-line-qty-0"]', '10,5')
+        await page.click('[data-testid="bom-add-line-btn"]')
+        await page.selectOption('[data-testid="bom-line-item-1"]', '12') // RM-B (PCS, allows_fraction: false)
+        await page.fill('[data-testid="bom-line-qty-1"]', '10')
+        await page.click('[data-testid="bom-submit-btn"]')
+        await page.waitForSelector('[data-testid="bom-detail-modal"]')
+        if (await page.locator('.swal2-confirm').count() > 0) await page.click('.swal2-confirm')
+
+        const fracBom = mockState.boms.at(-1)
+        const fracBomPayload = mockState.bomCreateRequests.at(-1).payload
+        assert.equal(fracBomPayload.base_output_quantity, '10.0000')
+        assert.equal(fracBomPayload.lines[0].quantity, '10.5000')
+        assert.equal(fracBomPayload.lines[1].quantity, '10.0000')
+        assert.equal((await page.textContent('[data-testid="bom-detail-base-qty"]')).trim(), '10 PCS')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-qty-0"]')).trim(), '10,5')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-unit-0"]')).trim(), 'KG')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-qty-1"]')).trim(), '10')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-unit-1"]')).trim(), 'PCS')
+        assert.equal((await page.textContent(`[data-testid="bom-row-base-qty-${fracBom.id}"]`)).trim(), '10 PCS')
+
+        // Reopen BOM edit modal -> editable values display without trailing .0000, edit to 10,005 -> canonical 10.0050 -> detail shows 10,005
+        await page.click('[data-testid="bom-edit-btn"]')
+        await page.waitForSelector('[data-testid="bom-base-output-input"]')
+        assert.equal(await page.inputValue('[data-testid="bom-base-output-input"]'), '10')
+        assert.equal(await page.inputValue('[data-testid="bom-line-qty-0"]'), '10,5')
+        assert.equal(await page.inputValue('[data-testid="bom-line-qty-1"]'), '10')
+        await page.fill('[data-testid="bom-line-qty-0"]', '10,005')
+        await page.click('[data-testid="bom-submit-btn"]')
+        await page.waitForSelector('[data-testid="bom-detail-modal"]')
+        if (await page.locator('.swal2-confirm').count() > 0) await page.click('.swal2-confirm')
+        assert.equal(mockState.boms.find((b) => b.id === fracBom.id)?.lines[0]?.quantity, '10.0050')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-qty-0"]')).trim(), '10,005')
+        await page.click('[aria-label="Tutup detail BOM"]')
+
+        // Legacy BOM stored with 4-decimal strings (10.0000, 10.0500, 0.0001)
+        const legacyBom = mockState.seedLegacyScale4Bom(1)
+        await page.reload()
+        await page.waitForFunction(() => typeof window.navigateTo === 'function')
+        await page.evaluate(() => window.navigateTo('/inventory/boms'))
+        await page.waitForSelector(`[data-testid="bom-row-base-qty-${legacyBom.id}"]`)
+        assert.equal((await page.textContent(`[data-testid="bom-row-base-qty-${legacyBom.id}"]`)).trim(), '10 PCS')
+        await page.click(`[data-testid="bom-detail-btn-${legacyBom.id}"]`)
+        await page.waitForSelector('[data-testid="bom-detail-modal"]')
+        assert.equal((await page.textContent('[data-testid="bom-detail-base-qty"]')).trim(), '10 PCS')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-qty-0"]')).trim(), '10')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-unit-0"]')).trim(), 'KG')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-qty-1"]')).trim(), '10,05')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-unit-1"]')).trim(), 'KG')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-qty-2"]')).trim(), '0,0001')
+        assert.equal((await page.textContent('[data-testid="bom-detail-line-unit-2"]')).trim(), 'KG')
+        await page.click('[aria-label="Tutup detail BOM"]')
 
         await context.close()
 
@@ -1367,6 +1533,21 @@ async function run() {
         assert.equal(new Set(mockState.bomCreateRequests.slice(mobileBomReqStart).map((r) => r.client_request_id)).size, 1)
         assert.equal(mockState.boms.length, mobileBomCountBefore503 + 1)
         assert.equal(await mobilePage.evaluate(() => localStorage.getItem('inventory.manufacturing.pendingCreate.v1:u103:c1:bom')), null)
+        // Mobile BOM quantity display verification (replayed BOM + legacy scale-4 BOM)
+        assert.equal((await mobilePage.textContent('[data-testid="bom-detail-base-qty"]')).trim(), '10 PCS')
+        assert.equal((await mobilePage.textContent('[data-testid="bom-detail-line-qty-0"]')).trim(), '4')
+        assert.equal((await mobilePage.textContent('[data-testid="bom-detail-line-unit-0"]')).trim(), 'KG')
+        assert.equal((await mobilePage.textContent(`[data-testid="bom-row-base-qty-${mobileCommittedBom.id}"]`)).trim(), '10 PCS')
+        await mobilePage.click('[aria-label="Tutup detail BOM"]')
+        await mobilePage.waitForSelector(`[data-testid="bom-detail-btn-${legacyBom.id}"]`)
+        assert.equal((await mobilePage.textContent(`[data-testid="bom-row-base-qty-${legacyBom.id}"]`)).trim(), '10 PCS')
+        await mobilePage.click(`[data-testid="bom-detail-btn-${legacyBom.id}"]`)
+        await mobilePage.waitForSelector('[data-testid="bom-detail-modal"]')
+        assert.equal((await mobilePage.textContent('[data-testid="bom-detail-base-qty"]')).trim(), '10 PCS')
+        assert.equal((await mobilePage.textContent('[data-testid="bom-detail-line-qty-0"]')).trim(), '10')
+        assert.equal((await mobilePage.textContent('[data-testid="bom-detail-line-qty-1"]')).trim(), '10,05')
+        assert.equal((await mobilePage.textContent('[data-testid="bom-detail-line-qty-2"]')).trim(), '0,0001')
+        assert.equal((await mobilePage.textContent('[data-testid="bom-detail-line-unit-0"]')).trim(), 'KG')
         await mobileCtx.close()
 
         assert.deepEqual(errors, [])
@@ -1430,6 +1611,13 @@ async function run() {
                 selected_after_page2_release: Number(p23SelectedAfterPage2),
                 sent_bom_id: p23SentBomId,
                 bom_101_sent_id: bom101.id,
+            },
+            bom_quantity_display: {
+                fractional_payload_base: fracBomPayload.base_output_quantity,
+                fractional_payload_line0: fracBomPayload.lines[0].quantity,
+                fractional_payload_line1: fracBomPayload.lines[1].quantity,
+                legacy_bom_id: legacyBom.id,
+                desktop_and_mobile_verified: true,
             },
             total_boms: mockState.boms.length,
             total_wos: mockState.workOrders.length,

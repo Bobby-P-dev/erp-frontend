@@ -5,6 +5,7 @@
 //    permission-safe direct link / unauthorized-origin fallback, and role-gated "Lihat PO" link.
 // 4. GoodsReceiptListView read-only Preview modal: loading, 500 error + retry, 403 error hiding detail link,
 //    account/company context switch guard, Escape/Tutup focus restoration, and "Buka Detail Lengkap".
+// 5. Warehouse master: employee assignment editing, company scope, and stale update recovery.
 //
 // Desktop (1440x960) & Mobile (390x844), zero pageerror, zero horizontal page overflow, keyboard navigation.
 
@@ -25,6 +26,7 @@ import QcInspectionQueueView from '/src/views/inventory/QcInspectionQueueView.vu
 import EximCustomsQueueView from '/src/views/inventory/EximCustomsQueueView.vue'
 import PoGoodsReceiptDetailView from '/src/views/inventory/PoGoodsReceiptDetailView.vue'
 import PurchaseOrderDetailView from '/src/views/purchasing/PurchaseOrderDetailView.vue'
+import WarehouseMasterView from '/src/views/admin/master/WarehouseMasterView.vue'
 import Feedback from '/src/components/ui/GlobalAlertDialog.vue'
 import { Toaster } from '/src/components/ui/sonner/index.js'
 import { useAuthStore } from '/src/stores/auth.js'
@@ -40,6 +42,8 @@ const router = createRouter({
     routes: [
         { path: '/', name: 'user.dashboard', component: placeholder('Dashboard Fallback'), meta: { requiresAuth: true } },
         { path: '/login', name: 'login', component: placeholder('Login Page'), meta: { guest: true } },
+        { path: '/admin/dashboard', name: 'admin.dashboard', component: placeholder('Admin Dashboard') },
+        { path: '/admin/master/warehouses', name: 'admin.master.warehouses', component: WarehouseMasterView, meta: { requiresAuth: true } },
         { path: '/purchasing/orders', name: 'user.purchasing.orders', component: placeholder('PO List'), meta: { requiresAuth: true, permission: 'rfq.read' } },
         { path: '/purchasing/orders/:id', name: 'user.purchasing.orders.detail', component: PurchaseOrderDetailView, meta: { requiresAuth: true, permission: 'rfq.read' } },
         { path: '/purchasing/direct-purchases/:id', name: 'user.purchasing.direct.detail', component: placeholder('Direct Purchase Detail'), meta: { requiresAuth: true } },
@@ -109,7 +113,14 @@ function createApiFixture() {
         emptyOnNextList: false,
         failDetailMode: null, // null | '500' | '403' | 'hold'
         heldDetailResolver: null,
+        assignmentIds: [31],
+        assignmentWrites: [],
     }
+    const employees = [
+        { id: 31, company_id: 11, name: 'Pegawai Lama', nik: 'P031', is_active: true },
+        { id: 32, company_id: 11, name: 'Pegawai Produksi', nik: 'P032', is_active: true },
+        { id: 33, company_id: 11, name: 'Pegawai Tambahan', nik: 'P033', is_active: true },
+    ]
 
     const sampleGr501 = {
         id: 501,
@@ -232,6 +243,34 @@ function createApiFixture() {
             return json(route, {
                 data: [{ id: cId === 11 ? 20 : 10, code: `WH-${cId}`, name: `Gudang ${cId}`, is_active: true }],
             })
+        }
+
+        if (path.endsWith('/default-receiving-destination')) return json(route, { data: null })
+
+        if (path === '/api/v1/employee/get-all') {
+            const companyId = url.searchParams.get('filter[company_id]')
+            assert.equal(companyId, '11')
+            assert.equal(url.searchParams.get('filter[is_active]'), '1')
+            const search = url.searchParams.get('search')?.toLowerCase()
+            const matching = employees.filter((employee) => !search
+                || employee.name.toLowerCase().includes(search) || employee.nik.toLowerCase().includes(search))
+            return json(route, { data: matching, meta: { current_page: 1, last_page: 1 } })
+        }
+
+        if (path.endsWith('/employee-assignments')) {
+            assert.equal(path, '/api/v1/inventory/companies/11/warehouses/20/employee-assignments')
+            if (req.method() === 'PUT') {
+                const body = req.postDataJSON()
+                state.assignmentWrites.push(body)
+                if (body.expected_employee_ids.join() !== state.assignmentIds.join()) {
+                    return json(route, { message: 'Daftar penugasan sudah berubah. Muat ulang sebelum menyimpan.' }, 409)
+                }
+                state.assignmentIds = body.employee_ids
+            }
+            return json(route, { data: state.assignmentIds.map((id) => ({
+                employee_id: id,
+                employee: employees.find((employee) => employee.id === id),
+            })) })
         }
 
         const locMatch = path.match(/\/api\/v1\/inventory\/companies\/(\d+)\/warehouses\/(\d+)\/locations$/)
@@ -584,6 +623,41 @@ try {
         await page.getByRole('link', { name: 'Lihat PO' }).click()
         await page.getByRole('heading', { name: 'PO-2026-0055' }).waitFor()
         assert.equal((await page.evaluate(() => window.getRouteSnapshot())).name, 'user.purchasing.orders.detail')
+
+        await page.evaluate(() => window.navigateTo({ name: 'admin.master.warehouses' }))
+        await page.getByLabel('Perusahaan', { exact: true }).selectOption('11')
+        await page.getByRole('button', { name: 'Kelola Penugasan' }).click()
+        const assignments = page.getByRole('dialog', { name: 'Penugasan Pegawai' })
+        await assignments.getByRole('button', { name: 'Hapus penugasan Pegawai Lama' }).waitFor()
+        await assignments.getByRole('searchbox', { name: 'Cari nama atau NIK' }).fill('P032')
+        await assignments.getByRole('button', { name: 'Cari', exact: true }).click()
+        await assignments.getByRole('button', { name: 'Tambahkan Pegawai Produksi' }).click()
+
+        // Another admin adds a third employee while the modal is open.
+        fixture.state.assignmentIds = [31, 33]
+        await assignments.getByRole('button', { name: 'Simpan Penugasan' }).click()
+        await assignments.getByRole('alert').filter({ hasText: 'Daftar penugasan sudah berubah' }).waitFor()
+        assert.deepEqual(fixture.state.assignmentIds, [31, 33])
+        await assignments.getByRole('button', { name: 'Muat Ulang Daftar' }).click()
+        await assignments.getByRole('button', { name: 'Hapus penugasan Pegawai Tambahan' }).waitFor()
+        await assignments.getByRole('button', { name: 'Tambahkan Pegawai Produksi' }).click()
+        await assignments.getByRole('button', { name: 'Simpan Penugasan' }).click()
+        await page.getByRole('status').filter({ hasText: 'Penugasan pegawai tersimpan.' }).waitFor()
+        assert.deepEqual(fixture.state.assignmentWrites, [
+            { employee_ids: [31, 32], expected_employee_ids: [31] },
+            { employee_ids: [31, 33, 32], expected_employee_ids: [31, 33] },
+        ])
+
+        await page.getByRole('button', { name: 'Kelola Penugasan' }).click()
+        await assignments.getByRole('button', { name: 'Hapus penugasan Pegawai Produksi' }).waitFor()
+        await assignments.getByRole('button', { name: 'Hapus penugasan Pegawai Lama' }).click()
+        await assignments.getByRole('button', { name: 'Simpan Penugasan' }).click()
+        await assignments.waitFor({ state: 'hidden' })
+        assert.deepEqual(fixture.state.assignmentIds, [33, 32])
+
+        const warehouseReader = makeUser(4, { companyId: 11, permissions: ['admin.read', 'warehouse-master.read'] })
+        await page.evaluate((user) => window.setAuthUser(user), warehouseReader)
+        assert.equal(await page.getByRole('button', { name: 'Kelola Penugasan' }).count(), 0)
 
         assert.deepEqual(pageErrors, [], `${viewport.name}: unexpected page errors: ${pageErrors.join('; ')}`)
         await context.close()

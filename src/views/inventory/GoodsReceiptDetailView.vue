@@ -7,6 +7,7 @@ import GoodsReceiptHandoverModal from '../../components/inventory/GoodsReceiptHa
 import { useAuthStore } from '../../stores/auth.js'
 import { getGoodsReceiptDetail } from '../../services/inventoryServices.js'
 import { extractApiError } from '../../services/stockInventoryServices.js'
+import { formatStockQuantity } from '../../utils/stockQuantity.js'
 import { isActiveInternalEmployee } from '../../utils/purchaseOrderDestination.js'
 import {
     Boxes,
@@ -308,17 +309,17 @@ watch(
 
                     <div class="border border-slate-200 rounded-lg p-3 text-center">
                         <span class="text-[11px] text-slate-400">Total Fisik Datang</span>
-                        <p class="text-lg font-bold font-mono text-slate-900 mt-0.5">{{ metrics.received }}</p>
+                        <p class="text-lg font-bold font-mono text-slate-900 mt-0.5">{{ formatStockQuantity(metrics.received) }}</p>
                     </div>
 
                     <div class="border border-emerald-200 bg-emerald-50/50 rounded-lg p-3 text-center">
                         <span class="text-[11px] text-emerald-700">Diterima Baik (Accepted)</span>
-                        <p class="text-lg font-bold font-mono text-emerald-700 mt-0.5">{{ metrics.accepted }}</p>
+                        <p class="text-lg font-bold font-mono text-emerald-700 mt-0.5">{{ formatStockQuantity(metrics.accepted) }}</p>
                     </div>
 
                     <div class="border border-rose-200 bg-rose-50/50 rounded-lg p-3 text-center">
                         <span class="text-[11px] text-rose-700">Ditolak / Cacat (Rejected)</span>
-                        <p class="text-lg font-bold font-mono text-rose-700 mt-0.5">{{ metrics.rejected }}</p>
+                        <p class="text-lg font-bold font-mono text-rose-700 mt-0.5">{{ formatStockQuantity(metrics.rejected) }}</p>
                     </div>
                 </div>
             </div>
@@ -510,16 +511,16 @@ watch(
                                 </td>
 
                                 <td class="py-3.5 px-4 text-center font-mono font-medium text-slate-700">
-                                    {{ row.quantity_ordered }}
+                                    {{ formatStockQuantity(row.quantity_ordered) }}
                                 </td>
 
                                 <td class="py-3.5 px-4 text-center font-mono font-semibold text-slate-900">
-                                    {{ row.quantity_received }}
+                                    {{ formatStockQuantity(row.quantity_received) }}
                                 </td>
 
                                 <td class="py-3.5 px-4 text-center">
                                     <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-mono font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                        {{ row.quantity_accepted }}
+                                        {{ formatStockQuantity(row.quantity_accepted) }}
                                     </span>
                                 </td>
 
@@ -528,7 +529,7 @@ watch(
                                         v-if="parseFloat(row.quantity_rejected) > 0"
                                         class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-mono font-bold bg-rose-50 text-rose-700 border border-rose-200"
                                     >
-                                        {{ row.quantity_rejected }}
+                                        {{ formatStockQuantity(row.quantity_rejected) }}
                                     </span>
                                     <span v-else class="text-slate-300 font-mono">-</span>
                                 </td>

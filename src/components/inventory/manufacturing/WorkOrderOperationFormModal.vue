@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { X, Plus, Trash2, AlertCircle, RefreshCw, ShieldAlert } from '@lucide/vue'
 import {
     listWorkOrderMaterialIssues,
@@ -14,8 +14,10 @@ import {
     reopenManufacturingWorkOrder,
 } from '../../../services/manufacturingServices.js'
 import { extractApiError } from '../../../services/stockInventoryServices.js'
+import { formatStockQuantity } from '../../../utils/stockQuantity.js'
 import {
     generateUuidV4,
+    formatEditableDecimal,
     parsePositiveSafeId,
     isUnknownManufacturingOutcome,
     isReplayAccessBlockedOutcome,
@@ -268,7 +270,7 @@ async function fetchBatchActiveQcResults() {
         if (!form.value.qc_result_id && active.length === 1) {
             form.value.qc_result_id = String(active[0].id)
             if (!form.value.quantity) {
-                form.value.quantity = String(active[0].passed_pending_putaway_quantity)
+                form.value.quantity = formatEditableDecimal(active[0].passed_pending_putaway_quantity)
             }
         }
     } catch (err) {
@@ -318,7 +320,7 @@ function hydrateForm() {
         fetchWipAllocations(1, false)
     } else if (props.actionType === 'qc_result') {
         form.value = {
-            passed_quantity: String(props.batch?.output_quantity ?? ''),
+            passed_quantity: formatEditableDecimal(props.batch?.output_quantity),
             failed_quantity: '0',
             quarantine_location_id: quarantineLocations.value[0]?.id ? String(quarantineLocations.value[0].id) : '',
             note: '',
@@ -345,6 +347,55 @@ function hydrateForm() {
         form.value = {}
     }
 }
+
+const dialogRef = ref(null)
+let previousFocusedEl = null
+
+function handleDialogKeydown(event) {
+    if (!props.open) return
+    if (document.querySelector('[role="alertdialog"]')) return
+    if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!submitting.value) emit('close')
+        return
+    }
+    if (event.key !== 'Tab' || !dialogRef.value) return
+    const focusable = [...dialogRef.value.querySelectorAll('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex="0"]')].filter((el) => el.getClientRects().length)
+    if (focusable.length === 0) return
+    const first = focusable[0]
+    const last = focusable[focusable.length - 1]
+    if (!dialogRef.value.contains(document.activeElement) || (!event.shiftKey && document.activeElement === last)) {
+        event.preventDefault()
+        first?.focus()
+    } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault()
+        last?.focus()
+    }
+}
+
+watch(
+    () => props.open,
+    async (isOpen, wasOpen) => {
+        if (isOpen && !wasOpen) {
+            previousFocusedEl = document.activeElement
+            document.addEventListener('keydown', handleDialogKeydown)
+            await nextTick()
+            const firstField = dialogRef.value?.querySelector('input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled)')
+            firstField?.focus()
+        } else if (!isOpen && wasOpen) {
+            document.removeEventListener('keydown', handleDialogKeydown)
+            if (previousFocusedEl?.isConnected) {
+                previousFocusedEl.focus()
+            }
+            previousFocusedEl = null
+        }
+    }
+)
+
+onBeforeUnmount(() => {
+    document.removeEventListener('keydown', handleDialogKeydown)
+})
 
 watch(
     () => [props.open, props.actionType, props.companyId, props.userId, props.workOrder?.id, props.batch?.id, props.reversalTarget?.sourceType, props.reversalTarget?.sourceId],
@@ -416,7 +467,7 @@ function removeRow(idx) {
 
 function formatAllocationOption(alloc) {
     const loc = alloc.wip_location?.code ? ` · WIP ${alloc.wip_location.code}` : ''
-    return `Alokasi #${alloc.material_issue_line_id} (Pengeluaran #${alloc.material_issue_id}) · ${alloc.item_code} — ${alloc.item_name} · Sisa ${alloc.wip_quantity_remaining} ${alloc.unit_code}${loc}`
+    return `Alokasi #${alloc.material_issue_line_id} (Pengeluaran #${alloc.material_issue_id}) · ${alloc.item_code} — ${alloc.item_name} · Sisa ${formatStockQuantity(alloc.wip_quantity_remaining, alloc.unit_code || '')}${loc}`
 }
 
 async function dispatchOperationApi(reqCompanyId, reqWorkOrderId, reqActionType, reqBatchId, reqPayload) {
@@ -448,16 +499,16 @@ function buildOperationSummary(actionType, payload) {
     }
     if (actionType === 'production_batch') {
         const dest = payload.qc_location_id ? 'Jalur QC' : 'Barang Jadi'
-        return `Output ${payload.output_quantity} (${dest}) · v${payload.expected_version}`
+        return `Output ${formatStockQuantity(payload.output_quantity, props.workOrder?.product_unit_code || '')} (${dest}) · v${payload.expected_version}`
     }
     if (actionType === 'material_return') {
         return `${payload.lines.length} alokasi dikembalikan · v${payload.expected_version}`
     }
     if (actionType === 'qc_result') {
-        return `Batch #${props.batch?.id} · Lulus ${payload.passed_quantity}, Gagal ${payload.failed_quantity}`
+        return `Batch #${props.batch?.id} · Lulus ${formatStockQuantity(payload.passed_quantity)}, Gagal ${formatStockQuantity(payload.failed_quantity)}`
     }
     if (actionType === 'putaway') {
-        return `Batch #${props.batch?.id} · Putaway ${payload.quantity}`
+        return `Batch #${props.batch?.id} · Putaway ${formatStockQuantity(payload.quantity, props.workOrder?.product_unit_code || '')}`
     }
     if (actionType === 'production_reversal') {
         const label = REVERSAL_SOURCE_TYPE_LABELS[payload.source_type] || payload.source_type
@@ -800,9 +851,10 @@ async function handleSubmit() {
         class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/50 p-4"
         role="dialog"
         aria-modal="true"
+        data-nested-dialog="true"
         data-testid="wo-op-form-modal"
     >
-        <div class="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl sm:p-7">
+        <div ref="dialogRef" class="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl sm:p-7">
             <div class="flex items-start justify-between gap-4 border-b border-slate-100 pb-4">
                 <div>
                     <h3 class="text-lg font-semibold text-slate-900" data-testid="wo-op-form-title">{{ modalTitle }}</h3>
@@ -944,7 +996,7 @@ async function handleSubmit() {
                                     >
                                         <option value="">-- Pilih Bahan WO --</option>
                                         <option v-for="wl in workOrder.lines || []" :key="wl.id" :value="String(wl.id)">
-                                            {{ wl.component_item_code }} — {{ wl.component_item_name }} (Sisa jatah: {{ wl.quantity_remaining_to_issue ?? wl.quantity_required }} {{ wl.unit_code }})
+                                            {{ wl.component_item_code }} — {{ wl.component_item_name }} (Sisa jatah: {{ formatStockQuantity(wl.quantity_remaining_to_issue ?? wl.quantity_required, wl.unit_code || '') }})
                                         </option>
                                     </select>
                                     <p v-if="lineErrors[idx]?.work_order_line_id" class="mt-1 text-xs text-rose-600" :data-testid="`wo-issue-line-err-id-${idx}`">
@@ -1046,7 +1098,7 @@ async function handleSubmit() {
                                 class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
                                 data-testid="wo-batch-output-qty"
                             />
-                            <p class="mt-0.5 text-[11px] text-slate-500">Sisa target: {{ workOrder.quantity_remaining_to_produce ?? workOrder.target_quantity }} {{ workOrder.product_unit_code }}</p>
+                            <p class="mt-0.5 text-[11px] text-slate-500">Sisa target: {{ formatStockQuantity(workOrder.quantity_remaining_to_produce ?? workOrder.target_quantity, workOrder.product_unit_code || '') }}</p>
                             <p v-if="fieldErrors.output_quantity" class="mt-1 text-xs text-rose-600">{{ fieldErrors.output_quantity }}</p>
                         </div>
                     </div>
@@ -1258,8 +1310,8 @@ async function handleSubmit() {
                 <!-- 4. QC RESULT FORM -->
                 <template v-else-if="actionType === 'qc_result'">
                     <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
-                        <p class="font-semibold text-slate-900">Batch #{{ batch?.id }} — Output {{ batch?.output_quantity }} {{ workOrder.product_unit_code }}</p>
-                        <p class="mt-0.5">Jumlah Lulus + Gagal harus sama persis dengan output batch ({{ batch?.output_quantity }} {{ workOrder.product_unit_code }}).</p>
+                        <p class="font-semibold text-slate-900">Batch #{{ batch?.id }} — Output {{ formatStockQuantity(batch?.output_quantity, workOrder.product_unit_code || '') }}</p>
+                        <p class="mt-0.5">Jumlah Lulus + Gagal harus sama persis dengan output batch ({{ formatStockQuantity(batch?.output_quantity, workOrder.product_unit_code || '') }}).</p>
                     </div>
                     <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <div>
@@ -1326,7 +1378,7 @@ async function handleSubmit() {
                         >
                             <option value="">-- Pilih Hasil QC Aktif --</option>
                             <option v-for="q in activeQcResults" :key="q.id" :value="String(q.id)">
-                                QC #{{ q.id }} · Lulus {{ q.passed_quantity }} · Sisa Putaway {{ q.passed_pending_putaway_quantity }} {{ q.unit_code || workOrder.product_unit_code }}
+                                QC #{{ q.id }} · Lulus {{ formatStockQuantity(q.passed_quantity) }} · Sisa Putaway {{ formatStockQuantity(q.passed_pending_putaway_quantity, q.unit_code || workOrder.product_unit_code || '') }}
                             </option>
                         </select>
                         <p v-if="fieldErrors.qc_result_id" class="mt-1 text-xs text-rose-600">{{ fieldErrors.qc_result_id }}</p>
@@ -1358,7 +1410,7 @@ async function handleSubmit() {
                                 data-testid="wo-putaway-qty"
                             />
                             <p v-if="selectedQcResult" class="mt-0.5 text-[11px] text-slate-500">
-                                Maksimal sisa lulus: {{ selectedQcResult.passed_pending_putaway_quantity }} {{ selectedQcResult.unit_code || workOrder.product_unit_code }}
+                                Maksimal sisa lulus: {{ formatStockQuantity(selectedQcResult.passed_pending_putaway_quantity, selectedQcResult.unit_code || workOrder.product_unit_code || '') }}
                             </p>
                             <p v-if="fieldErrors.quantity" class="mt-1 text-xs text-rose-600">{{ fieldErrors.quantity }}</p>
                         </div>
@@ -1409,7 +1461,7 @@ async function handleSubmit() {
                     <div v-else class="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900" data-testid="wo-close-ready">
                         <p class="font-semibold">Work Order siap ditutup.</p>
                         <p class="mt-0.5">
-                            Output diproduksi: {{ workOrder.quantity_produced }} / {{ workOrder.target_quantity }} {{ workOrder.product_unit_code }}.
+                            Output diproduksi: {{ formatStockQuantity(workOrder.quantity_produced ?? '0') }} / {{ formatStockQuantity(workOrder.target_quantity, workOrder.product_unit_code || '') }}.
                             WIP alokasi nol, inspeksi QC selesai, dan hasil lulus sudah di-putaway.
                         </p>
                     </div>
