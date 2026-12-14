@@ -25,6 +25,33 @@ export function getBomStatusMeta(status) {
     return BOM_STATUS_META[status] || { label: status || '-', badgeClass: 'bg-slate-100 text-slate-700 border-slate-200' }
 }
 
+export function isInitialBomRevision(revision) {
+    const num = Number(revision)
+    return Number.isSafeInteger(num) && num === 1
+}
+
+export function formatBomRevisionLabel(revision) {
+    const num = Number(revision)
+    if (!Number.isSafeInteger(num) || num < 1) return '-'
+    return num === 1 ? 'BOM Awal' : `Revisi ${num}`
+}
+
+export function getBomActivateActionLabel(revision) {
+    return isInitialBomRevision(revision) ? 'Aktifkan BOM' : 'Aktifkan Revisi'
+}
+
+export function getBomConfirmActivateLabel(revision) {
+    return isInitialBomRevision(revision) ? 'Ya, Aktifkan BOM' : 'Ya, Aktifkan Revisi'
+}
+
+export function getBomRetireActionLabel(revision) {
+    return isInitialBomRevision(revision) ? 'Hentikan BOM' : 'Hentikan Revisi'
+}
+
+export function getBomConfirmRetireLabel(revision) {
+    return isInitialBomRevision(revision) ? 'Ya, Hentikan BOM' : 'Ya, Hentikan Revisi'
+}
+
 export function getWoStatusMeta(status) {
     return WO_STATUS_META[status] || { label: status || '-', badgeClass: 'bg-slate-100 text-slate-700 border-slate-200' }
 }

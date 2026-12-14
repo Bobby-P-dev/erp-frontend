@@ -102,12 +102,12 @@ function makeUsers() {
 function createMockState() {
     const stockItemsByCompany = {
         1: [
-            { id: 10, company_id: 1, item_id: 100, stock_unit_id: 1, allows_fraction: false, item: { id: 100, code: 'FG-001', name: 'Panel Produk', deleted_at: null }, stock_unit: { id: 1, code: 'PCS', name: 'Pieces' } },
-            { id: 11, company_id: 1, item_id: 101, stock_unit_id: 2, allows_fraction: true, item: { id: 101, code: 'RM-A', name: 'Bahan A Resin', deleted_at: null }, stock_unit: { id: 2, code: 'KG', name: 'Kilogram' } },
-            { id: 12, company_id: 1, item_id: 102, stock_unit_id: 1, allows_fraction: false, item: { id: 102, code: 'RM-B', name: 'Bahan B Sekrup', deleted_at: null }, stock_unit: { id: 1, code: 'PCS', name: 'Pieces' } },
+            { id: 10, company_id: 1, item_id: 100, stock_unit_id: 1, allows_fraction: false, item: { id: 100, code: 'FG-001', name: 'Panel Produk', item_type: 'Finished Goods', deleted_at: null }, stock_unit: { id: 1, code: 'PCS', name: 'Pieces' } },
+            { id: 11, company_id: 1, item_id: 101, stock_unit_id: 2, allows_fraction: true, item: { id: 101, code: 'RM-A', name: 'Bahan A Resin', item_type: 'Raw Material', deleted_at: null }, stock_unit: { id: 2, code: 'KG', name: 'Kilogram' } },
+            { id: 12, company_id: 1, item_id: 102, stock_unit_id: 1, allows_fraction: false, item: { id: 102, code: 'RM-B', name: 'Bahan B Sekrup', item_type: 'Raw Material', deleted_at: null }, stock_unit: { id: 1, code: 'PCS', name: 'Pieces' } },
         ],
         2: [
-            { id: 20, company_id: 2, item_id: 200, stock_unit_id: 1, allows_fraction: false, item: { id: 200, code: 'FG-C2', name: 'Produk Cabang 2', deleted_at: null }, stock_unit: { id: 1, code: 'PCS', name: 'Pieces' } },
+            { id: 20, company_id: 2, item_id: 200, stock_unit_id: 1, allows_fraction: false, item: { id: 200, code: 'FG-C2', name: 'Produk Cabang 2', item_type: 'Finished Goods', deleted_at: null }, stock_unit: { id: 1, code: 'PCS', name: 'Pieces' } },
         ],
     }
 
@@ -294,10 +294,21 @@ function createMockState() {
 
             if (sub === '/stock-items' && method === 'GET') {
                 if (denyStockItemsLookup) return { status: 403, data: { message: 'Akses item stok ditolak.' } }
-                const rows = (stockItemsByCompany[companyId] || []).map(({ id, item, stock_unit, allows_fraction }) => ({
+                const itemType = url.searchParams.get('item_type') || ''
+                const search = (url.searchParams.get('search') || '').trim().toLowerCase()
+                let rows = (stockItemsByCompany[companyId] || []).map(({ id, item, stock_unit, allows_fraction }) => ({
                     id, item, unit: stock_unit, allows_fraction,
                 }))
-                return { status: 200, data: { data: rows, meta: { current_page: 1, last_page: 1, per_page: 50, total: rows.length, from: 1, to: rows.length }, links: {} } }
+                if (itemType) {
+                    rows = rows.filter((r) => r.item?.item_type === itemType)
+                }
+                if (search) {
+                    rows = rows.filter((r) =>
+                        String(r.item?.code || '').toLowerCase().includes(search)
+                        || String(r.item?.name || '').toLowerCase().includes(search)
+                    )
+                }
+                return { status: 200, data: { data: rows, meta: { current_page: 1, last_page: 1, per_page: 50, total: rows.length, from: rows.length ? 1 : 0, to: rows.length }, links: {} } }
             }
 
             if (sub === '/warehouses' && method === 'GET') {
@@ -737,8 +748,10 @@ async function run() {
         // Navigate to BOM, create Rev 1 (10 pcs = 4.0000 kg A + 20.0000 pcs B), activate Rev 1
         await page.click('[data-menu="boms"]')
         await page.waitForSelector('[data-testid="bom-create-btn"]')
+        assert.equal((await page.textContent('[data-testid="bom-create-btn"]')).trim(), 'Buat BOM')
         await page.click('[data-testid="bom-create-btn"]')
         await page.waitForSelector('[data-testid="bom-product-select"]')
+        assert.equal((await page.textContent('[data-testid="bom-form-title"]')).trim(), 'Buat BOM')
         await page.selectOption('[data-testid="bom-product-select"]', '10')
         await page.fill('[data-testid="bom-base-output-input"]', '10')
         await page.selectOption('[data-testid="bom-line-item-0"]', '11')
@@ -749,6 +762,11 @@ async function run() {
         await page.click('[data-testid="bom-submit-btn"]')
         await page.waitForSelector('[data-testid="bom-detail-modal"]')
         assert.equal((await page.textContent('[data-testid="bom-detail-status"]')).trim(), 'Draft')
+        assert.equal((await page.textContent('[data-testid="bom-detail-revision"]')).trim(), 'BOM Awal')
+        assert.equal((await page.textContent('[data-testid="bom-open-activate-btn"]')).trim(), 'Aktifkan BOM')
+        const bomTableHeaders = (await page.locator('[data-testid="bom-table"] thead th').allTextContents()).map((t) => t.trim())
+        assert.equal(bomTableHeaders.includes('Versi'), false, 'BOM table must not display technical Versi column')
+        assert.equal((await page.textContent('[data-testid="bom-row-revision-1"]')).trim(), 'BOM Awal')
         // Verify canonical API payload stays scale-4 while list & detail render readable quantities
         const rev1Payload = mockState.bomCreateRequests.at(-1).payload
         assert.equal(rev1Payload.base_output_quantity, '10.0000')
@@ -772,11 +790,13 @@ async function run() {
         await page.waitForSelector('[data-testid="wo-create-btn"]')
         await page.click('[data-testid="wo-create-btn"]')
         await page.waitForSelector('[data-testid="wo-bom-select"]')
-        // Focused regression: WO create form BOM dropdown, summary, and target placeholder use readable Indonesian format
+        // Focused regression: WO create form BOM dropdown, summary, and target placeholder use unified BOM Awal / Revisi N + readable Indonesian format
         const bomOption1Text = (await page.textContent('[data-testid="wo-bom-select"] option[value="1"]')).trim()
-        assert.match(bomOption1Text, /Rev #1 \(Dasar 10 PCS\)/)
+        assert.match(bomOption1Text, /BOM Awal \(Dasar 10 PCS\)/)
+        assert.equal(bomOption1Text.includes('Rev #'), false)
         assert.equal(bomOption1Text.includes('10.0000'), false)
         await page.selectOption('[data-testid="wo-bom-select"]', '1')
+        assert.match((await page.textContent('[data-testid="wo-selected-bom-revision"]')).trim(), /BOM Awal/)
         const bomSummaryText = (await page.textContent('[data-testid="wo-selected-bom-base-qty"]')).trim()
         assert.match(bomSummaryText, /Kuantitas dasar BOM: 10 PCS/)
         assert.equal(bomSummaryText.includes('10.0000'), false)
@@ -790,8 +810,9 @@ async function run() {
 
         assert.equal(mockState.woCreateRequests.at(-1).payload.target_quantity, '25.0000')
         assert.equal((await page.textContent('[data-testid="wo-detail-target"]')).trim(), '25 PCS')
-        assert.equal((await page.textContent('[data-testid="wo-detail-bom-rev"]')).trim(), 'Rev #1 (Dasar 10 PCS)')
+        assert.equal((await page.textContent('[data-testid="wo-detail-bom-rev"]')).trim(), 'BOM Awal (Dasar 10 PCS)')
         assert.equal((await page.textContent('[data-testid="wo-row-target-1"]')).trim(), '25 PCS')
+        assert.match((await page.textContent('[data-testid="wo-row-bom-rev-1"]')).trim(), /^BOM Awal/)
         await page.waitForSelector('[data-testid="wo-shortage-notice"]')
         // Switch to Bahan tab to inspect per-line requirements, availability, shortage, and stock info notice
         await page.click('[data-testid="wo-tab-materials"]')
@@ -822,15 +843,20 @@ async function run() {
         await page.evaluate(() => window.navigateTo('/inventory/boms'))
         await page.click('[data-testid="bom-create-btn"]')
         await page.selectOption('[data-testid="bom-product-select"]', '10')
+        await page.waitForFunction(() => document.querySelector('[data-testid="bom-form-title"]')?.textContent?.trim() === 'Buat Revisi')
         await page.fill('[data-testid="bom-base-output-input"]', '10')
         await page.selectOption('[data-testid="bom-line-item-0"]', '11')
         await page.fill('[data-testid="bom-line-qty-0"]', '5.0000')
         await page.click('[data-testid="bom-submit-btn"]')
         await page.waitForSelector('[data-testid="bom-detail-modal"]')
+        assert.equal((await page.textContent('[data-testid="bom-detail-revision"]')).trim(), 'Revisi 2')
+        assert.equal((await page.textContent('[data-testid="bom-open-activate-btn"]')).trim(), 'Aktifkan Revisi')
         await page.click('[data-testid="bom-open-activate-btn"]')
         await page.waitForSelector('[data-testid="bom-activate-replace-info"]')
+        assert.equal((await page.textContent('[data-testid="bom-confirm-activate-btn"]')).trim(), 'Ya, Aktifkan Revisi')
         await page.click('[data-testid="bom-confirm-activate-btn"]')
         await page.waitForFunction(() => document.querySelector('[data-testid="bom-detail-status"]')?.textContent?.trim() === 'Aktif')
+        assert.equal((await page.textContent('[data-testid="bom-row-revision-2"]')).trim(), 'Revisi 2')
 
         // Go back to WO2 -> release -> 409 -> switch active BOM -> release succeeds!
         await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
@@ -849,30 +875,50 @@ async function run() {
         await page.waitForSelector('[data-testid="wo-detail-conflict"]')
         await page.click('[data-testid="wo-switch-active-bom-btn"]')
         await page.waitForSelector('[data-testid="wo-retired-bom-guidance"]')
+        assert.match(await page.textContent('[data-testid="wo-retired-bom-guidance"]'), /BOM Awal/)
         const reopenedDetailResponse = page.waitForResponse((response) =>
             response.url().endsWith('/work-orders/2') && response.request().method() === 'GET')
         allowDetailReload()
         await (await reopenedDetailResponse).finished()
         await page.unroute(detailReloadPath, reloadHandler)
+        assert.match((await page.textContent('[data-testid="wo-bom-select"] option[value="2"]')).trim(), /Revisi 2 \(Dasar 10 PCS\)/)
         await page.selectOption('[data-testid="wo-bom-select"]', '2')
         assert.equal(await page.locator('[data-testid="wo-detail-modal"]').count(), 0)
         await page.click('[data-testid="wo-submit-btn"]')
         await page.waitForSelector('[data-testid="wo-detail-modal"]')
-        assert.match(await page.textContent('[data-testid="wo-detail-bom-rev"]'), /Rev #2/)
+        assert.equal((await page.textContent('[data-testid="wo-detail-bom-rev"]')).trim(), 'Revisi 2 (Dasar 10 PCS)')
+        assert.match((await page.textContent('[data-testid="wo-row-bom-rev-2"]')).trim(), /^Revisi 2/)
+        // Verify WO2 BOM detail link opens Revisi 2 directly
+        const wo2BomHref = await page.getAttribute('[data-testid="wo-bom-link"]', 'href')
+        assert.match(wo2BomHref || '', /company_id=1/)
+        assert.match(wo2BomHref || '', /bom_id=2/)
+        await page.click('[data-testid="wo-bom-link"]')
+        await page.waitForSelector('[data-testid="bom-detail-modal"]')
+        assert.equal((await page.textContent('[data-testid="bom-detail-revision"]')).trim(), 'Revisi 2')
+        await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
+        await page.waitForSelector('[data-testid="wo-detail-btn-1"]')
 
-        // Released WO1 still shows Rev #1 snapshot & not_comparable test
+        // Released WO1 still shows BOM Awal snapshot, BOM detail link points to BOM #1, & not_comparable test
         mockState.workOrders[0].lines[0].force_not_comparable = true
-        await page.click('[aria-label="Tutup detail Work Order"]')
         await page.click('[data-testid="wo-detail-btn-1"]')
         await page.waitForSelector('[data-testid="wo-not-comparable-notice"]')
-        assert.match(await page.textContent('[data-testid="wo-detail-bom-rev"]'), /Rev #1/)
+        assert.equal((await page.textContent('[data-testid="wo-detail-bom-rev"]')).trim(), 'BOM Awal (Dasar 10 PCS)')
+        assert.match((await page.textContent('[data-testid="wo-row-bom-rev-1"]')).trim(), /^BOM Awal/)
+        const wo1BomHref = await page.getAttribute('[data-testid="wo-bom-link"]', 'href')
+        assert.match(wo1BomHref || '', /company_id=1/)
+        assert.match(wo1BomHref || '', /bom_id=1/)
         await page.click('[data-testid="wo-tab-materials"]')
         await page.waitForSelector('[data-testid="wo-line-status-0"]')
         assert.match(await page.textContent('[data-testid="wo-line-status-0"]'), /Tidak dapat dibandingkan/)
+        await page.click('[data-testid="wo-tab-summary"]')
+        await page.click('[data-testid="wo-bom-link"]')
+        await page.waitForSelector('[data-testid="bom-detail-modal"]')
+        assert.equal((await page.textContent('[data-testid="bom-detail-revision"]')).trim(), 'BOM Awal')
+        await page.evaluate(() => window.navigateTo('/inventory/work-orders'))
+        await page.waitForSelector('[data-testid="wo-create-btn"]')
 
         // Test Create WO uncertain outcome (503) -> refresh + second tab recovery with EXACT same UUID!
         mockState.setFailNextWoCreateWith503(true)
-        await page.click('[aria-label="Tutup detail Work Order"]')
         await page.click('[data-testid="wo-create-btn"]')
         await page.selectOption('[data-testid="wo-bom-select"]', '2')
         await page.selectOption('[data-testid="wo-warehouse-select"]', '1')

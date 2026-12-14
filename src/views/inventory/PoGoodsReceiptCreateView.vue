@@ -26,6 +26,7 @@ import { extractApiError } from '../../services/stockInventoryServices.js'
 import { generateUuidV4 } from '../../utils/uuid.js'
 import { todayWibDateString } from '../../utils/stockQuantity.js'
 import { formatDestinationLabel } from '../../utils/purchaseOrderDestination.js'
+import { canReadPurchaseOrderDetail, inventoryReceiptListTarget } from '../../utils/poGoodsReceiptNavigation.js'
 import { formatScaledQuantity } from '../../utils/supplierPurchaseOrderShipment.js'
 import {
     PO_GR_CROSS_TAB_CHANNEL,
@@ -56,10 +57,19 @@ const authStore = useAuthStore()
 const companyId = computed(() => Number(route.params.companyId || 0))
 const shipmentId = computed(() => Number(route.params.shipmentId || 0))
 const canCreate = computed(() => canCreatePoGoodsReceipt(authStore))
+const fromInventory = computed(() => route.query.from === 'inventory-receipts')
+const backToPo = computed(() => !fromInventory.value && canReadPurchaseOrderDetail(authStore))
 
 const loading = ref(false)
 const loadError = ref('')
 const summary = ref(null)
+
+function goBack() {
+    if (backToPo.value && purchaseOrder.value) {
+        return router.push({ name: 'user.purchasing.orders.detail', params: { id: purchaseOrder.value.id }, query: { tab: 'delivery' } })
+    }
+    return router.push(inventoryReceiptListTarget('pending-po', companyId.value))
+}
 
 const receiptDate = ref(todayWibDateString())
 const deliveryNoteNumber = ref('')
@@ -728,10 +738,10 @@ async function handleSubmit() {
                 <button
                     type="button"
                     class="inline-flex items-center gap-2 text-sm font-semibold text-slate-600 hover:text-[#014BAA] cursor-pointer"
-                    @click="purchaseOrder ? router.push({ name: 'user.purchasing.orders.detail', params: { id: purchaseOrder.id }, query: { tab: 'delivery' } }) : router.back()"
+                    @click="goBack"
                 >
                     <ArrowLeft class="size-4" />
-                    <span>Kembali ke Detail PO</span>
+                    <span>{{ backToPo && purchaseOrder ? 'Kembali ke Detail PO' : 'Kembali ke Penerimaan Barang' }}</span>
                 </button>
             </div>
 
@@ -769,7 +779,11 @@ async function handleSubmit() {
 
                         <RouterLink
                             v-if="createdReceipt"
-                            :to="{ name: 'user.inventory.po-goods-receipts.detail', params: { companyId, receiptId: createdReceipt.id } }"
+                            :to="{
+                                name: 'user.inventory.po-goods-receipts.detail',
+                                params: { companyId, receiptId: createdReceipt.id },
+                                query: backToPo ? { from: 'po' } : { from: 'inventory-receipts' },
+                            }"
                             class="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700"
                         >
                             <CheckCircle2 class="size-4" />

@@ -125,14 +125,18 @@ export function normalizePaginatedResponse(body, fallbackPage = 1, fallbackPerPa
 
 // --- BOM Endpoints ---
 
-export async function listManufacturingBoms(companyId, params = {}) {
+export async function listManufacturingBoms(companyId, params = {}, config = {}) {
     const query = pickAllowedParams(params, [
         'status',
         'product_stock_item_id',
         'per_page',
         'page',
     ])
-    const res = await api.get(bomsPath(companyId), { params: query })
+    const requestConfig = { params: query }
+    if (config?.signal) {
+        requestConfig.signal = config.signal
+    }
+    const res = await api.get(bomsPath(companyId), requestConfig)
     return normalizePaginatedResponse(
         res.data,
         Number(query.page ?? 1),
@@ -315,9 +319,11 @@ export async function listWorkOrderClosureEvents(companyId, workOrderId, params 
 
 // --- Catalog Lookup Helpers ---
 
-export async function listCatalogStockItems(companyId, params = {}) {
-    const query = pickAllowedParams(params, ['search', 'page', 'per_page'])
-    const body = await listStockItems(companyId, query)
+export const BOM_PRODUCT_ITEM_TYPE = 'Finished Goods'
+
+export async function listCatalogStockItems(companyId, params = {}, config = {}) {
+    const query = pickAllowedParams(params, ['search', 'item_type', 'page', 'per_page'])
+    const body = await listStockItems(companyId, query, config)
     const catalog = normalizePaginatedResponse(
         body,
         Number(query.page ?? 1),

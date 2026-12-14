@@ -288,11 +288,23 @@ export async function getStockPosting(companyId, postingId) {
     return data.data
 }
 
-export async function listStockItems(companyId, params = {}) {
+export async function listStockItems(companyId, params = {}, config = {}) {
     const { data } = await api.get(`${companyPath(companyId)}/stock-items`, {
+        ...config,
         params: cleanParams(params),
     })
     return data
+}
+
+export async function registerStockItem(companyId, itemId, payload) {
+    const response = await api.put(`${companyPath(companyId)}/stock-items/${itemId}`, {
+        stock_unit_id: payload.stock_unit_id,
+        allows_fraction: Boolean(payload.allows_fraction),
+    })
+    return {
+        status: response.status,
+        data: response.data?.data ?? response.data,
+    }
 }
 
 // --- Opening Balances (Phase 3) ---

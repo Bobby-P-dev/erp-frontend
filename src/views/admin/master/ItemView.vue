@@ -2,6 +2,7 @@
 import { ref, onMounted, watch, computed } from 'vue'
 import {
     Package,
+    PackageCheck,
     Plus,
     Edit,
     Trash2,
@@ -18,6 +19,8 @@ import {
 import { searchUnits } from '../../../services/unitServices.js'
 import { searchAccountingAccounts } from '../../../services/accountingAccountServices.js'
 import { showLoading, showSuccess, showError, showConfirm } from '../../../utils/swal.js'
+import { useAuthStore } from '../../../stores/auth.js'
+import { canManageStockRegistration, isFinishedGoodsItem } from '../../../utils/stockItemRegistration.js'
 import PageHeader from '../../../components/ui/PageHeader.vue'
 import Pagination from '../../../components/ui/Pagination.vue'
 import BaseInput from '../../../components/ui/BaseInput.vue'
@@ -25,10 +28,16 @@ import SearchInput from '../../../components/ui/SearchInput.vue'
 import BaseButton from '../../../components/ui/BaseButton.vue'
 import BaseTable from '../../../components/ui/BaseTable.vue'
 import SearchableSelect from '../../../components/ui/SearchableSelect.vue'
+import RegisterStockItemDialog from '../../../components/inventory/stock/RegisterStockItemDialog.vue'
 
 // ==========================================
 // STATE
 // ==========================================
+const authStore = useAuthStore()
+const canManageStock = computed(() => canManageStockRegistration(authStore))
+const stockRegOpen = ref(false)
+const stockRegItem = ref(null)
+
 const items = ref([])
 const unitsList = ref([])
 const accountsList = ref([])
@@ -208,6 +217,17 @@ const closeModal = () => {
     isEditing.value = false
     editId.value = null
     errors.value = {}
+}
+
+const openStockRegistration = (item) => {
+    if (!canManageStock.value || !isFinishedGoodsItem(item)) return
+    stockRegItem.value = item
+    stockRegOpen.value = true
+}
+
+const closeStockRegistration = () => {
+    stockRegOpen.value = false
+    stockRegItem.value = null
 }
 
 const saveItem = async () => {
@@ -436,6 +456,17 @@ const getItemTypeBadgeClass = (type) => {
                     <!-- Actions -->
                     <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                         <div class="flex items-center justify-end gap-1.5">
+                            <button
+                                v-if="canManageStock && isFinishedGoodsItem(item)"
+                                type="button"
+                                @click="openStockRegistration(item)"
+                                :data-testid="`register-stock-item-btn-${item.id}`"
+                                class="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 transition-colors"
+                                title="Daftarkan ke Stok"
+                            >
+                                <PackageCheck class="w-3.5 h-3.5" />
+                                <span>Daftarkan ke Stok</span>
+                            </button>
                             <button 
                                 @click="openModal(item)" 
                                 class="p-2 text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-xl transition-colors"
@@ -623,5 +654,12 @@ const getItemTypeBadgeClass = (type) => {
                 </div>
             </div>
         </Teleport>
+
+        <RegisterStockItemDialog
+            :open="stockRegOpen"
+            :item="stockRegItem"
+            :initial-units="unitsList"
+            @close="closeStockRegistration"
+        />
     </div>
 </template>

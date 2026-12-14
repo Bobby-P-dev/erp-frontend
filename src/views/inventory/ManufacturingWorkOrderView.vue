@@ -22,6 +22,7 @@ import { extractApiError } from '../../services/stockInventoryServices.js'
 import { formatStockQuantity } from '../../utils/stockQuantity.js'
 import {
     getWoStatusMeta,
+    formatBomRevisionLabel,
     loadPendingCreate,
     clearPendingCreate,
     markPendingCreateUncertain,
@@ -533,7 +534,7 @@ onBeforeUnmount(() => {
                         <tr v-for="row in rows" :key="row.id" class="hover:bg-slate-50/70" :data-testid="`wo-row-${row.id}`">
                             <td class="px-4 py-3">
                                 <div class="font-semibold text-slate-900">{{ row.wo_number }}</div>
-                                <div class="text-xs text-slate-500">BOM Rev #{{ row.bom_revision }} · v{{ row.version }}</div>
+                                <div class="text-xs text-slate-500" :data-testid="`wo-row-bom-rev-${row.id}`">{{ formatBomRevisionLabel(row.bom_revision) }} · v{{ row.version }}</div>
                             </td>
                             <td class="px-4 py-3">
                                 <div class="font-medium text-slate-900">{{ row.product_item_code }}</div>

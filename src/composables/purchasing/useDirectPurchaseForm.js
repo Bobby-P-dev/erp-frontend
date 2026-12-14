@@ -11,7 +11,7 @@ import {
     submitDirectPurchaseForPayment 
 } from '@/services/directPurchaseServices.js'
 import { searchCurrencies } from '@/services/currencyServices.js'
-import { showLoading, showSuccess, showError, showConfirm, closeSwal } from '@/utils/swal.js'
+import { showLoading, showSuccess, showError, showConfirm, showToast, closeSwal } from '@/utils/swal.js'
 import { formatCurrency } from '@/composables/useFormatter.js'
 
 export function useDirectPurchaseForm() {
@@ -35,6 +35,7 @@ export function useDirectPurchaseForm() {
     const selectedPlanId = ref('')
 
     // Form State
+    const formErrorSummary = ref('')
     const form = ref({
         purchase_channel: 'marketplace', // 'marketplace' | 'direct_supplier' | 'retail_store'
         supplier_id: null,

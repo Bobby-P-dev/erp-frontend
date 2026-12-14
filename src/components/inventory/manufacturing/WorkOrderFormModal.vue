@@ -14,6 +14,7 @@ import { formatStockQuantity } from '../../../utils/stockQuantity.js'
 import {
     generateUuidV4,
     formatEditableDecimal,
+    formatBomRevisionLabel,
     validateWorkOrderForm,
     buildWorkOrderCreatePayload,
     buildWorkOrderUpdatePayload,
@@ -124,7 +125,7 @@ function formatBomOption(bom) {
     const code = bom.product_stock_item?.item?.code || `#${bom.product_stock_item_id}`
     const name = bom.product_stock_item?.item?.name || 'Produk'
     const unit = bom.product_unit?.code || ''
-    return `${code} — ${name} · Rev #${bom.revision} (Dasar ${formatStockQuantity(bom.base_output_quantity, unit)})`
+    return `${code} — ${name} · ${formatBomRevisionLabel(bom.revision)} (Dasar ${formatStockQuantity(bom.base_output_quantity, unit)})`
 }
 
 async function fetchActiveBoms(page = 1, append = false) {
@@ -548,7 +549,7 @@ async function handleSubmit() {
                 <div v-if="editingBomRetired || requireBomSwitchNotice" class="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900" data-testid="wo-retired-bom-guidance">
                     <AlertCircle class="mt-0.5 size-4 shrink-0 text-amber-700" />
                     <span>
-                        Revisi BOM tersimpan (Rev #{{ editingWorkOrder?.bom_revision }}) sudah pensiun. Pilih revisi BOM aktif terbaru secara eksplisit dan simpan untuk meninjau hasil hitung ulang kebutuhan bahan sebelum merilis.
+                        BOM tersimpan ({{ formatBomRevisionLabel(editingWorkOrder?.bom_revision) }}) sudah pensiun. Pilih revisi BOM aktif terbaru secara eksplisit dan simpan untuk meninjau hasil hitung ulang kebutuhan bahan sebelum merilis.
                     </span>
                 </div>
 
@@ -596,7 +597,7 @@ async function handleSubmit() {
                             v-if="isEdit && editingWorkOrder?.bom_id && !activeBoms.some((b) => Number(b.id) === Number(editingWorkOrder.bom_id))"
                             :value="String(editingWorkOrder.bom_id)"
                         >
-                            {{ editingWorkOrder.product_item_code }} — Rev #{{ editingWorkOrder.bom_revision }} (Pensiun — pilih revisi aktif)
+                            {{ editingWorkOrder.product_item_code }} — {{ formatBomRevisionLabel(editingWorkOrder.bom_revision) }} (Pensiun — pilih revisi aktif)
                         </option>
                         <option v-for="bom in activeBoms" :key="bom.id" :value="String(bom.id)">
                             {{ formatBomOption(bom) }}
@@ -625,8 +626,8 @@ async function handleSubmit() {
                 </div>
 
                 <div v-if="selectedBom" class="rounded-xl border border-blue-100 bg-blue-50/60 p-3 text-xs text-blue-900" data-testid="wo-selected-bom-summary">
-                    <p class="font-medium">
-                        Produk: {{ selectedBom.product_stock_item?.item?.code }} — {{ selectedBom.product_stock_item?.item?.name }}
+                    <p class="font-medium" data-testid="wo-selected-bom-revision">
+                        Produk: {{ selectedBom.product_stock_item?.item?.code }} — {{ selectedBom.product_stock_item?.item?.name }} · {{ formatBomRevisionLabel(selectedBom.revision) }}
                     </p>
                     <p class="mt-0.5 text-blue-800" data-testid="wo-selected-bom-base-qty">
                         Kuantitas dasar BOM: {{ formatStockQuantity(selectedBom.base_output_quantity, selectedBom.product_unit?.code || '') }} · Satuan: {{ selectedBom.product_stock_item?.allows_fraction ? 'Desimal (4 angka)' : 'Bilangan bulat' }}

@@ -4,13 +4,18 @@ import { X, Plus, Trash2, AlertCircle, RefreshCw, Search } from '@lucide/vue'
 import {
     createManufacturingBom,
     updateManufacturingBom,
+    listManufacturingBoms,
     listCatalogStockItems,
+    canViewManufacturingBoms,
     canLookupInventoryCatalog,
+    BOM_PRODUCT_ITEM_TYPE,
 } from '../../../services/manufacturingServices.js'
 import { extractApiError } from '../../../services/stockInventoryServices.js'
+import { isAbortLikeError } from '../../../utils/stockItemRegistration.js'
 import {
     generateUuidV4,
     formatEditableDecimal,
+    formatBomRevisionLabel,
     validateBomForm,
     buildBomCreatePayload,
     buildBomUpdatePayload,
@@ -41,13 +46,68 @@ const emit = defineEmits(['close', 'saved', 'pending-changed', 'conflict-reload'
 
 const isEdit = computed(() => Boolean(props.editingBom?.id))
 const canLookup = computed(() => canLookupInventoryCatalog(props.authStore))
+const canReadBomHistory = computed(() => canViewManufacturingBoms(props.authStore))
 
-const stockItems = ref([])
-const stockItemSearch = ref('')
-const stockItemPage = ref(1)
-const stockItemLastPage = ref(1)
-const stockItemsLoading = ref(false)
-const lookupError = ref('')
+// Contextual BOM history lookup for selected output product (create mode, all statuses incl. retired)
+// 'idle' | 'loading' | 'ready' | 'error'
+const productHistoryState = ref('idle')
+const productHasBomHistory = ref(null)
+const isVerifiedRevisionCreate = computed(() => (
+    !isEdit.value
+    && productHistoryState.value === 'ready'
+    && productHasBomHistory.value === true
+))
+const createActionLabel = computed(() => (isVerifiedRevisionCreate.value ? 'Buat Revisi' : 'Buat BOM'))
+const formTitle = computed(() => (
+    isEdit.value
+        ? `Ubah Draft ${formatBomRevisionLabel(props.editingBom?.revision)}`
+        : createActionLabel.value
+))
+
+// Separated Output Product lookup state (item_type = Finished Goods, create mode only)
+const productItems = ref([])
+const selectedProductRecord = ref(null)
+const productSearch = ref('')
+const productAppliedSearch = ref('')
+const productPage = ref(1)
+const productLastPage = ref(1)
+const productLoading = ref(false)
+const productInFlight = ref(null)
+// 'idle' | 'loading' | 'ready' | 'denied' | 'error'
+const productLookupState = ref('idle')
+const productLookupError = ref('')
+const productFailedRequest = ref(null)
+const productHasActiveSearch = computed(() => productAppliedSearch.value !== '')
+const productSearchDirty = computed(() => productSearch.value.trim() !== productAppliedSearch.value)
+const isSameProductPage1InFlight = computed(() => Boolean(
+    productLoading.value
+    && productInFlight.value
+    && !productInFlight.value.append
+    && productInFlight.value.page === 1
+    && productInFlight.value.query === productSearch.value.trim()
+))
+
+// Separated Component lookup state (general stock catalog, no item_type filter)
+const componentItems = ref([])
+const selectedComponentRecords = ref(new Map())
+const componentSearch = ref('')
+const componentAppliedSearch = ref('')
+const componentPage = ref(1)
+const componentLastPage = ref(1)
+const componentLoading = ref(false)
+const componentInFlight = ref(null)
+// 'idle' | 'loading' | 'ready' | 'denied' | 'error'
+const componentLookupState = ref('idle')
+const componentLookupError = ref('')
+const componentFailedRequest = ref(null)
+const componentSearchDirty = computed(() => componentSearch.value.trim() !== componentAppliedSearch.value)
+const isSameComponentPage1InFlight = computed(() => Boolean(
+    componentLoading.value
+    && componentInFlight.value
+    && !componentInFlight.value.append
+    && componentInFlight.value.page === 1
+    && componentInFlight.value.query === componentSearch.value.trim()
+))
 
 const form = ref({
     product_stock_item_id: '',
@@ -64,8 +124,39 @@ const fieldErrors = ref({})
 const lineErrors = ref({})
 const formError = ref('')
 const conflictMessage = ref('')
-let lookupSeq = 0
+let productLookupSeq = 0
+let componentLookupSeq = 0
+let productHistorySeq = 0
+let productAbortController = null
+let componentAbortController = null
+let productHistoryAbortController = null
 let unsubscribePending = () => {}
+
+function abortProductHistoryLookup() {
+    if (productHistoryAbortController) {
+        productHistoryAbortController.abort()
+        productHistoryAbortController = null
+    }
+}
+
+function resetProductHistoryLookup() {
+    abortProductHistoryLookup()
+    productHistorySeq++
+    productHistoryState.value = 'idle'
+    productHasBomHistory.value = null
+}
+
+function abortLookups() {
+    if (productAbortController) {
+        productAbortController.abort()
+        productAbortController = null
+    }
+    if (componentAbortController) {
+        componentAbortController.abort()
+        componentAbortController = null
+    }
+    abortProductHistoryLookup()
+}
 
 function syncActivePending() {
     if (isEdit.value) {
@@ -88,30 +179,96 @@ function bindPendingSync() {
 }
 
 onBeforeUnmount(() => {
+    abortLookups()
     unsubscribePending()
+})
+
+const productOptions = computed(() => {
+    const map = new Map()
+    if (isEdit.value) {
+        const p = props.editingBom?.product_stock_item
+        const id = parsePositiveSafeId(p?.id)
+        if (id) map.set(id, p)
+        return Array.from(map.values())
+    }
+    if (selectedProductRecord.value) {
+        const sid = parsePositiveSafeId(selectedProductRecord.value?.id)
+        if (sid) map.set(sid, selectedProductRecord.value)
+    }
+    for (const item of productItems.value) {
+        const id = parsePositiveSafeId(item?.id)
+        if (id && !map.has(id)) map.set(id, item)
+    }
+    return Array.from(map.values())
+})
+
+const componentOptions = computed(() => {
+    const map = new Map()
+    for (const [id, item] of selectedComponentRecords.value.entries()) {
+        if (id && item) map.set(id, item)
+    }
+    for (const item of componentItems.value) {
+        const id = parsePositiveSafeId(item?.id)
+        if (id && !map.has(id)) map.set(id, item)
+    }
+    for (const line of props.editingBom?.lines || []) {
+        const id = parsePositiveSafeId(line?.component_stock_item?.id)
+        if (id && !map.has(id)) {
+            map.set(id, line.component_stock_item)
+        }
+    }
+    return Array.from(map.values())
+})
+
+const productItemsById = computed(() => {
+    const map = new Map()
+    for (const item of productOptions.value) {
+        const id = parsePositiveSafeId(item?.id)
+        if (id) map.set(id, item)
+    }
+    return map
+})
+
+const componentItemsById = computed(() => {
+    const map = new Map()
+    for (const item of componentOptions.value) {
+        const id = parsePositiveSafeId(item?.id)
+        if (id) map.set(id, item)
+    }
+    return map
 })
 
 const stockItemsById = computed(() => {
     const map = new Map()
-    for (const item of stockItems.value) {
-        const id = parsePositiveSafeId(item?.id)
-        if (id) map.set(id, item)
+    for (const [id, item] of componentItemsById.value.entries()) {
+        map.set(id, item)
+    }
+    for (const [id, item] of productItemsById.value.entries()) {
+        map.set(id, item)
     }
     if (props.editingBom?.product_stock_item?.id) {
         const p = props.editingBom.product_stock_item
         if (!map.has(Number(p.id))) map.set(Number(p.id), p)
-    }
-    for (const line of props.editingBom?.lines || []) {
-        if (line?.component_stock_item?.id && !map.has(Number(line.component_stock_item.id))) {
-            map.set(Number(line.component_stock_item.id), line.component_stock_item)
-        }
     }
     return map
 })
 
 const selectedProduct = computed(() => {
     const id = parsePositiveSafeId(form.value.product_stock_item_id)
-    return id ? stockItemsById.value.get(id) ?? null : null
+    return id ? productItemsById.value.get(id) ?? null : null
+})
+
+const deniedCatalogBanner = computed(() => {
+    if (productLookupState.value === 'denied' && productLookupError.value) {
+        return productLookupError.value
+    }
+    if (componentLookupState.value === 'denied' && componentLookupError.value) {
+        return componentLookupError.value
+    }
+    if (!canLookup.value) {
+        return props.catalogDeniedMessage || 'Izin baca master gudang (warehouse-master.read) diperlukan untuk memuat pilihan item stok.'
+    }
+    return ''
 })
 
 function formatStockItemLabel(stockItem) {
@@ -123,44 +280,184 @@ function formatStockItemLabel(stockItem) {
     return `${code} — ${name}${unitCode ? ` (${unitCode}, ${fracLabel})` : ''}`
 }
 
-async function fetchStockItems(page = 1, append = false) {
+async function fetchProductItems({ page = 1, append = false, query = '' } = {}) {
+    if (isEdit.value) return
     const cid = parsePositiveSafeId(props.companyId)
     if (!cid) return
     if (!canLookup.value) {
-        lookupError.value = props.catalogDeniedMessage || 'Izin baca master gudang (warehouse-master.read) diperlukan untuk memuat pilihan item stok.'
+        productLookupState.value = 'denied'
+        productLookupError.value = props.catalogDeniedMessage || 'Izin baca master gudang (warehouse-master.read) diperlukan untuk memuat pilihan Produk Keluaran.'
         return
     }
-    const seq = ++lookupSeq
-    stockItemsLoading.value = true
-    lookupError.value = ''
+    if (productAbortController) {
+        productAbortController.abort()
+    }
+    const controller = new AbortController()
+    productAbortController = controller
+    const seq = ++productLookupSeq
+    const normalizedQuery = String(query ?? '').trim()
+    productInFlight.value = { page, append, query: normalizedQuery }
+    productLoading.value = true
+    productLookupState.value = 'loading'
+    productLookupError.value = ''
+
     try {
-        const res = await listCatalogStockItems(cid, {
-            search: stockItemSearch.value.trim(),
-            page,
-            per_page: 50,
-        })
-        if (seq !== lookupSeq) return
+        const res = await listCatalogStockItems(
+            cid,
+            {
+                search: normalizedQuery,
+                item_type: BOM_PRODUCT_ITEM_TYPE,
+                page,
+                per_page: 50,
+            },
+            { signal: controller.signal },
+        )
+        if (seq !== productLookupSeq || parsePositiveSafeId(props.companyId) !== cid || !props.open || isEdit.value) return
         if (append) {
-            const seen = new Set(stockItems.value.map((i) => Number(i.id)))
-            const merged = [...stockItems.value]
+            const seen = new Set(productItems.value.map((i) => Number(i.id)))
+            const merged = [...productItems.value]
             for (const row of res.data) {
                 if (!seen.has(Number(row.id))) merged.push(row)
             }
-            stockItems.value = merged
+            productItems.value = merged
         } else {
-            stockItems.value = res.data
+            productItems.value = res.data
+            productAppliedSearch.value = normalizedQuery
         }
-        stockItemPage.value = res.meta.current_page
-        stockItemLastPage.value = res.meta.last_page
+        productPage.value = res.meta.current_page
+        productLastPage.value = res.meta.last_page
+        productFailedRequest.value = null
+        productLookupState.value = 'ready'
     } catch (err) {
-        if (seq !== lookupSeq) return
-        const parsed = extractApiError(err, 'Gagal memuat daftar item stok.')
-        lookupError.value = parsed.status === 403
-            ? 'Akses katalog item stok ditolak (403). Diperlukan izin warehouse-master.read.'
-            : parsed.message
+        if (isAbortLikeError(err)) return
+        if (seq !== productLookupSeq || parsePositiveSafeId(props.companyId) !== cid || !props.open) return
+        const parsed = extractApiError(err, 'Gagal memuat daftar Barang Jadi untuk Produk Keluaran.')
+        productFailedRequest.value = { page, append, query: normalizedQuery }
+        if (parsed.status === 403) {
+            productLookupState.value = 'denied'
+            productLookupError.value = 'Akses katalog Produk Keluaran ditolak (403). Diperlukan izin warehouse-master.read.'
+        } else {
+            productLookupState.value = 'error'
+            productLookupError.value = parsed.message
+        }
     } finally {
-        if (seq === lookupSeq) stockItemsLoading.value = false
+        if (productAbortController === controller) {
+            productAbortController = null
+        }
+        if (seq === productLookupSeq) {
+            productLoading.value = false
+            productInFlight.value = null
+        }
     }
+}
+
+function searchProductItems() {
+    if (isSameProductPage1InFlight.value) return
+    fetchProductItems({ page: 1, append: false, query: productSearch.value.trim() })
+}
+
+function loadMoreProductItems() {
+    if (productLoading.value || productSearchDirty.value || productPage.value >= productLastPage.value) return
+    fetchProductItems({ page: productPage.value + 1, append: true, query: productAppliedSearch.value })
+}
+
+function retryProductItems() {
+    if (productLoading.value) return
+    const failed = productFailedRequest.value
+    if (failed) {
+        fetchProductItems(failed)
+        return
+    }
+    fetchProductItems({ page: 1, append: false, query: productSearch.value.trim() })
+}
+
+async function fetchComponentItems({ page = 1, append = false, query = '' } = {}) {
+    const cid = parsePositiveSafeId(props.companyId)
+    if (!cid) return
+    if (!canLookup.value) {
+        componentLookupState.value = 'denied'
+        componentLookupError.value = props.catalogDeniedMessage || 'Izin baca master gudang (warehouse-master.read) diperlukan untuk memuat pilihan item bahan.'
+        return
+    }
+    if (componentAbortController) {
+        componentAbortController.abort()
+    }
+    const controller = new AbortController()
+    componentAbortController = controller
+    const seq = ++componentLookupSeq
+    const normalizedQuery = String(query ?? '').trim()
+    componentInFlight.value = { page, append, query: normalizedQuery }
+    componentLoading.value = true
+    componentLookupState.value = 'loading'
+    componentLookupError.value = ''
+
+    try {
+        const res = await listCatalogStockItems(
+            cid,
+            {
+                search: normalizedQuery,
+                page,
+                per_page: 50,
+            },
+            { signal: controller.signal },
+        )
+        if (seq !== componentLookupSeq || parsePositiveSafeId(props.companyId) !== cid || !props.open) return
+        if (append) {
+            const seen = new Set(componentItems.value.map((i) => Number(i.id)))
+            const merged = [...componentItems.value]
+            for (const row of res.data) {
+                if (!seen.has(Number(row.id))) merged.push(row)
+            }
+            componentItems.value = merged
+        } else {
+            componentItems.value = res.data
+            componentAppliedSearch.value = normalizedQuery
+        }
+        componentPage.value = res.meta.current_page
+        componentLastPage.value = res.meta.last_page
+        componentFailedRequest.value = null
+        componentLookupState.value = 'ready'
+    } catch (err) {
+        if (isAbortLikeError(err)) return
+        if (seq !== componentLookupSeq || parsePositiveSafeId(props.companyId) !== cid || !props.open) return
+        const parsed = extractApiError(err, 'Gagal memuat daftar item bahan.')
+        componentFailedRequest.value = { page, append, query: normalizedQuery }
+        if (parsed.status === 403) {
+            componentLookupState.value = 'denied'
+            componentLookupError.value = 'Akses katalog item bahan ditolak (403). Diperlukan izin warehouse-master.read.'
+        } else {
+            componentLookupState.value = 'error'
+            componentLookupError.value = parsed.message
+        }
+    } finally {
+        if (componentAbortController === controller) {
+            componentAbortController = null
+        }
+        if (seq === componentLookupSeq) {
+            componentLoading.value = false
+            componentInFlight.value = null
+        }
+    }
+}
+
+function searchComponentItems() {
+    if (isSameComponentPage1InFlight.value) return
+    fetchComponentItems({ page: 1, append: false, query: componentSearch.value.trim() })
+}
+
+function loadMoreComponentItems() {
+    if (componentLoading.value || componentSearchDirty.value || componentPage.value >= componentLastPage.value) return
+    fetchComponentItems({ page: componentPage.value + 1, append: true, query: componentAppliedSearch.value })
+}
+
+function retryComponentItems() {
+    if (componentLoading.value) return
+    const failed = componentFailedRequest.value
+    if (failed) {
+        fetchComponentItems(failed)
+        return
+    }
+    fetchComponentItems({ page: 1, append: false, query: componentSearch.value.trim() })
 }
 
 function hydrateForm() {
@@ -168,7 +465,6 @@ function hydrateForm() {
     lineErrors.value = {}
     formError.value = ''
     conflictMessage.value = ''
-    lookupError.value = props.catalogDeniedMessage || ''
 
     if (props.editingBom) {
         clientRequestId.value = ''
@@ -199,36 +495,153 @@ function hydrateForm() {
 
 watch(
     () => [props.open, props.editingBom, props.companyId, props.userId],
-    ([isOpen]) => {
+    ([isOpen, , nextCid], [, , prevCid] = []) => {
+        abortLookups()
+        productLookupSeq++
+        componentLookupSeq++
+        resetProductHistoryLookup()
         if (!isOpen) {
             unsubscribePending()
             activePending.value = null
+            productLoading.value = false
+            productInFlight.value = null
+            componentLoading.value = false
+            componentInFlight.value = null
             return
         }
-        stockItems.value = Array.isArray(props.initialStockItems) ? [...props.initialStockItems] : []
-        stockItemSearch.value = ''
-        stockItemPage.value = 1
-        stockItemLastPage.value = 1
+
+        const companyChanged = prevCid !== undefined && String(nextCid) !== String(prevCid)
+
+        // Reset separated Output Product lookup state — NEVER seed from initialStockItems
+        productItems.value = []
+        selectedProductRecord.value = null
+        productSearch.value = ''
+        productAppliedSearch.value = ''
+        productPage.value = 1
+        productLastPage.value = 1
+        productLoading.value = false
+        productInFlight.value = null
+        productLookupState.value = 'idle'
+        productLookupError.value = ''
+        productFailedRequest.value = null
+
+        // Reset separated Component lookup state — seed from initialStockItems only when same company,
+        // and always fetch page 1 metadata so meta.current_page / meta.last_page are accurate.
+        componentItems.value = !companyChanged && Array.isArray(props.initialStockItems)
+            ? [...props.initialStockItems]
+            : []
+        selectedComponentRecords.value = new Map()
+        componentSearch.value = ''
+        componentAppliedSearch.value = ''
+        componentPage.value = 1
+        componentLastPage.value = 1
+        componentLoading.value = false
+        componentInFlight.value = null
+        componentLookupState.value = componentItems.value.length > 0 ? 'ready' : 'idle'
+        componentLookupError.value = ''
+        componentFailedRequest.value = null
+
         hydrateForm()
         bindPendingSync()
-        if (stockItems.value.length === 0 && canLookup.value) {
-            fetchStockItems(1, false)
+
+        if (!canLookup.value) {
+            const msg = props.catalogDeniedMessage || 'Izin baca master gudang (warehouse-master.read) diperlukan untuk memuat pilihan item stok.'
+            if (!isEdit.value) {
+                productLookupState.value = 'denied'
+                productLookupError.value = msg
+            }
+            componentLookupState.value = 'denied'
+            componentLookupError.value = msg
+            return
         }
+
+        if (!isEdit.value) {
+            fetchProductItems({ page: 1, append: false, query: '' })
+        }
+        fetchComponentItems({ page: 1, append: false, query: '' })
     },
     { immediate: true }
 )
 
+async function fetchProductBomHistory(productId) {
+    resetProductHistoryLookup()
+    if (isEdit.value) return
+    const cid = parsePositiveSafeId(props.companyId)
+    const pid = parsePositiveSafeId(productId)
+    if (!cid || !pid || !canReadBomHistory.value) return
+
+    const controller = new AbortController()
+    productHistoryAbortController = controller
+    const seq = ++productHistorySeq
+    productHistoryState.value = 'loading'
+
+    try {
+        const res = await listManufacturingBoms(
+            cid,
+            {
+                product_stock_item_id: pid,
+                per_page: 1,
+            },
+            { signal: controller.signal },
+        )
+        if (
+            seq !== productHistorySeq
+            || parsePositiveSafeId(props.companyId) !== cid
+            || parsePositiveSafeId(form.value.product_stock_item_id) !== pid
+            || !props.open
+            || isEdit.value
+        ) return
+
+        const total = Number(res.meta?.total ?? res.data.length ?? 0)
+        productHasBomHistory.value = total > 0 || res.data.length > 0
+        productHistoryState.value = 'ready'
+    } catch (err) {
+        if (isAbortLikeError(err)) return
+        if (
+            seq !== productHistorySeq
+            || parsePositiveSafeId(props.companyId) !== cid
+            || parsePositiveSafeId(form.value.product_stock_item_id) !== pid
+            || !props.open
+            || isEdit.value
+        ) return
+        productHasBomHistory.value = null
+        productHistoryState.value = 'error'
+    } finally {
+        if (productHistoryAbortController === controller) {
+            productHistoryAbortController = null
+        }
+    }
+}
+
 function onProductChange() {
     const id = parsePositiveSafeId(form.value.product_stock_item_id)
-    const meta = id ? stockItemsById.value.get(id) : null
+    const meta = id ? productItemsById.value.get(id) ?? null : null
+    selectedProductRecord.value = meta
     form.value.product_unit_id = meta?.stock_unit_id ? String(meta.stock_unit_id) : ''
+    if (fieldErrors.value.product_stock_item_id) {
+        const next = { ...fieldErrors.value }
+        delete next.product_stock_item_id
+        fieldErrors.value = next
+    }
+    if (!isEdit.value) {
+        if (id) {
+            fetchProductBomHistory(id)
+        } else {
+            resetProductHistoryLookup()
+        }
+    }
 }
 
 function onComponentChange(index) {
     const row = form.value.lines[index]
     if (!row) return
     const id = parsePositiveSafeId(row.component_stock_item_id)
-    const meta = id ? stockItemsById.value.get(id) : null
+    const meta = id ? componentItemsById.value.get(id) ?? null : null
+    if (id && meta) {
+        const nextMap = new Map(selectedComponentRecords.value)
+        nextMap.set(id, meta)
+        selectedComponentRecords.value = nextMap
+    }
     row.unit_id = meta?.stock_unit_id ? String(meta.stock_unit_id) : ''
 }
 
@@ -274,8 +687,9 @@ async function replayActivePending() {
         emit('pending-changed')
         if (!isSameContext()) return
         syncActivePending()
-        const title = result.status === 200 ? 'Draft BOM dipulihkan (Replay)' : 'Draft BOM dibuat'
-        showSuccess(title, `Revisi #${result.data.revision} terkonfirmasi dengan UUID asli.`)
+        const revLabel = formatBomRevisionLabel(result.data.revision)
+        const title = result.status === 200 ? `${revLabel} dipulihkan (Replay)` : `${revLabel} dibuat`
+        showSuccess(title, `${revLabel} terkonfirmasi dengan UUID asli.`)
         emit('saved', { bom: result.data, status: result.status, companyId: reqCompanyId })
         emit('close')
     } catch (err) {
@@ -352,7 +766,8 @@ async function handleSubmit() {
             const payload = buildBomUpdatePayload(form.value, reqEditVersion)
             const updated = await updateManufacturingBom(reqCompanyId, reqEditBomId, payload)
             if (!isSameContext()) return
-            showSuccess('Draft BOM diperbarui', `Revisi #${updated.revision} (v${updated.version}) berhasil disimpan.`)
+            const revLabel = formatBomRevisionLabel(updated.revision)
+            showSuccess(`Draft ${revLabel} diperbarui`, `${revLabel} berhasil disimpan.`)
             emit('saved', { bom: updated, status: 200, companyId: reqCompanyId })
             emit('close')
             return
@@ -403,8 +818,9 @@ async function handleSubmit() {
         if (!isSameContext()) return
         syncActivePending()
 
-        const title = result.status === 200 ? 'Draft BOM dipulihkan (Replay)' : 'Draft BOM dibuat'
-        showSuccess(title, `Revisi #${result.data.revision} berhasil dicatat.`)
+        const revLabel = formatBomRevisionLabel(result.data.revision)
+        const title = result.status === 200 ? `${revLabel} dipulihkan (Replay)` : `${revLabel} dibuat`
+        showSuccess(title, `${revLabel} berhasil dicatat.`)
         emit('saved', { bom: result.data, status: result.status, companyId: reqCompanyId })
         emit('close')
     } catch (err) {
@@ -487,8 +903,8 @@ async function handleSubmit() {
         <div class="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-xl sm:p-7">
             <div class="flex items-start justify-between gap-4 border-b border-slate-100 pb-4">
                 <div>
-                    <h2 class="text-lg font-semibold text-slate-900">
-                        {{ isEdit ? `Ubah Draft BOM — Revisi #${editingBom.revision}` : 'Buat Draft BOM Baru' }}
+                    <h2 class="text-lg font-semibold text-slate-900" data-testid="bom-form-title">
+                        {{ formTitle }}
                     </h2>
                     <p class="mt-1 text-xs text-slate-500">
                         {{ isEdit ? 'Produk ditetapkan saat pembuatan draft. Mengirim lines mengganti seluruh komposisi bahan.' : 'Pilih produk keluaran dan komposisi bahan satu tingkat dengan satuan stok masing-masing.' }}
@@ -533,9 +949,9 @@ async function handleSubmit() {
                     </div>
                 </div>
 
-                <div v-if="lookupError" class="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900" data-testid="bom-lookup-error">
+                <div v-if="deniedCatalogBanner" class="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900" data-testid="bom-lookup-error">
                     <AlertCircle class="mt-0.5 size-4 shrink-0 text-amber-600" />
-                    <span>{{ lookupError }}</span>
+                    <span>{{ deniedCatalogBanner }}</span>
                 </div>
 
                 <div v-if="conflictMessage" class="flex flex-col gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900" data-testid="bom-form-conflict">
@@ -559,38 +975,41 @@ async function handleSubmit() {
                     <span>{{ formError }}</span>
                 </div>
 
-                <!-- Stock item search bar -->
-                <div v-if="canLookup" class="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
-                    <label class="block text-xs font-medium text-slate-600">Cari Item Stok Perusahaan</label>
+                <!-- Output Product lookup bar (Finished Goods only, create mode) -->
+                <div v-if="!isEdit && canLookup" class="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                    <label class="block text-xs font-medium text-slate-600" for="bom-product-search-input">Cari Produk Keluaran (Finished Goods)</label>
                     <div class="mt-1.5 flex flex-wrap items-center gap-2">
                         <div class="relative flex-1">
                             <Search class="pointer-events-none absolute left-2.5 top-2.5 size-4 text-slate-400" />
                             <input
-                                v-model="stockItemSearch"
+                                id="bom-product-search-input"
+                                v-model="productSearch"
                                 type="text"
-                                placeholder="Cari kode atau nama item..."
+                                placeholder="Cari kode atau nama Barang Jadi..."
                                 class="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-sm focus:border-blue-600 focus:outline-none"
-                                data-testid="bom-stock-item-search"
-                                @keyup.enter="fetchStockItems(1, false)"
+                                data-testid="bom-product-search"
+                                @keydown.enter.prevent="searchProductItems"
                             />
                         </div>
                         <button
                             type="button"
-                            class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                            :disabled="stockItemsLoading"
-                            @click="fetchStockItems(1, false)"
+                            class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                            :disabled="isSameProductPage1InFlight"
+                            data-testid="bom-product-search-btn"
+                            @click="searchProductItems"
                         >
-                            Cari
+                            {{ isSameProductPage1InFlight ? 'Memuat...' : 'Cari Produk' }}
                         </button>
                         <button
-                            v-if="stockItemPage < stockItemLastPage"
+                            v-if="productPage < productLastPage"
                             type="button"
-                            class="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100"
-                            :disabled="stockItemsLoading"
-                            data-testid="bom-stock-item-load-more"
-                            @click="fetchStockItems(stockItemPage + 1, true)"
+                            class="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
+                            :disabled="productLoading || productSearchDirty"
+                            :title="productSearchDirty ? 'Klik Cari Produk atau tekan Enter untuk menerapkan pencarian baru' : undefined"
+                            data-testid="bom-product-load-more"
+                            @click="loadMoreProductItems"
                         >
-                            Muat Halaman Berikutnya
+                            Muat Produk Berikutnya
                         </button>
                     </div>
                 </div>
@@ -598,20 +1017,67 @@ async function handleSubmit() {
                 <!-- Product & Base output -->
                 <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <div>
-                        <label class="block text-xs font-medium text-slate-700">Produk Keluaran *</label>
+                        <label class="block text-xs font-medium text-slate-700" for="bom-product-select">Produk Keluaran *</label>
                         <select
+                            id="bom-product-select"
                             v-model="form.product_stock_item_id"
-                            :disabled="isEdit || stockItemsLoading"
+                            :disabled="isEdit || (productLoading && productOptions.length === 0)"
                             class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100"
                             data-testid="bom-product-select"
                             @change="onProductChange"
                         >
-                            <option value="">-- Pilih Produk --</option>
-                            <option v-for="item in Array.from(stockItemsById.values())" :key="item.id" :value="String(item.id)">
+                            <option value="">{{ productLoading && productOptions.length === 0 ? 'Memuat Barang Jadi...' : '-- Pilih Produk (Barang Jadi) --' }}</option>
+                            <option v-for="item in productOptions" :key="item.id" :value="String(item.id)">
                                 {{ formatStockItemLabel(item) }}
                             </option>
                         </select>
-                        <p v-if="fieldErrors.product_stock_item_id" class="mt-1 text-xs text-rose-600">{{ fieldErrors.product_stock_item_id }}</p>
+                        <p v-if="!isEdit && productLookupState === 'denied'" class="mt-1 text-xs text-amber-800" data-testid="bom-product-lookup-denied">
+                            {{ productLookupError }}
+                        </p>
+                        <div
+                            v-else-if="!isEdit && productLookupState === 'error'"
+                            class="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-xs text-rose-800"
+                            data-testid="bom-product-lookup-error"
+                        >
+                            <span>{{ productLookupError }}</span>
+                            <button
+                                type="button"
+                                class="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-white px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                                data-testid="bom-product-retry-btn"
+                                @click="retryProductItems"
+                            >
+                                <RefreshCw class="size-3" /> Coba Lagi
+                            </button>
+                        </div>
+                        <p
+                            v-else-if="!isEdit && productLookupState === 'ready' && !productHasActiveSearch && productItems.length === 0"
+                            class="mt-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
+                            data-testid="bom-product-empty-company"
+                        >
+                            Perusahaan ini belum memiliki Barang Jadi (Finished Goods) yang terdaftar di katalog stok. Daftarkan SKU Barang Jadi melalui Master Item terlebih dahulu.
+                        </p>
+                        <p
+                            v-else-if="!isEdit && productLookupState === 'ready' && productHasActiveSearch && productItems.length === 0"
+                            class="mt-1 text-xs text-slate-600"
+                            data-testid="bom-product-empty-search"
+                        >
+                            Tidak ada Barang Jadi yang cocok dengan pencarian.
+                        </p>
+                        <p v-if="fieldErrors.product_stock_item_id" class="mt-1 text-xs text-rose-600" data-testid="bom-product-error">{{ fieldErrors.product_stock_item_id }}</p>
+                        <p
+                            v-if="!isEdit && productHistoryState === 'ready' && productHasBomHistory === false"
+                            class="mt-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs text-blue-900"
+                            data-testid="bom-form-revision-context"
+                        >
+                            Produk ini belum memiliki BOM pada perusahaan aktif. Draft akan tersimpan sebagai BOM Awal.
+                        </p>
+                        <p
+                            v-else-if="!isEdit && productHistoryState === 'ready' && productHasBomHistory === true"
+                            class="mt-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs text-indigo-900"
+                            data-testid="bom-form-revision-context"
+                        >
+                            Produk ini sudah memiliki riwayat BOM pada perusahaan aktif. Draft baru akan dicatat sebagai revisi berikutnya.
+                        </p>
                     </div>
 
                     <div>
@@ -659,6 +1125,61 @@ async function handleSubmit() {
                             <Plus class="size-3.5" /> Tambah Bahan
                         </button>
                     </div>
+
+                    <!-- Component catalog search bar (general stock catalog, no item_type filter) -->
+                    <div v-if="canLookup" class="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                        <label class="block text-xs font-medium text-slate-600" for="bom-component-search-input">Cari Item Bahan Perusahaan</label>
+                        <div class="mt-1.5 flex flex-wrap items-center gap-2">
+                            <div class="relative flex-1">
+                                <Search class="pointer-events-none absolute left-2.5 top-2.5 size-4 text-slate-400" />
+                                <input
+                                    id="bom-component-search-input"
+                                    v-model="componentSearch"
+                                    type="text"
+                                    placeholder="Cari kode atau nama item..."
+                                    class="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-sm focus:border-blue-600 focus:outline-none"
+                                    data-testid="bom-stock-item-search"
+                                    @keydown.enter.prevent="searchComponentItems"
+                                />
+                            </div>
+                            <button
+                                type="button"
+                                class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                                :disabled="isSameComponentPage1InFlight"
+                                data-testid="bom-stock-item-search-btn"
+                                @click="searchComponentItems"
+                            >
+                                {{ isSameComponentPage1InFlight ? 'Memuat...' : 'Cari' }}
+                            </button>
+                            <button
+                                v-if="componentPage < componentLastPage"
+                                type="button"
+                                class="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
+                                :disabled="componentLoading || componentSearchDirty"
+                                :title="componentSearchDirty ? 'Klik Cari atau tekan Enter untuk menerapkan pencarian baru' : undefined"
+                                data-testid="bom-stock-item-load-more"
+                                @click="loadMoreComponentItems"
+                            >
+                                Muat Halaman Berikutnya
+                            </button>
+                        </div>
+                        <div
+                            v-if="componentLookupState === 'error'"
+                            class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-xs text-rose-800"
+                            data-testid="bom-component-lookup-error"
+                        >
+                            <span>{{ componentLookupError }}</span>
+                            <button
+                                type="button"
+                                class="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-white px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                                data-testid="bom-component-retry-btn"
+                                @click="retryComponentItems"
+                            >
+                                <RefreshCw class="size-3" /> Coba Lagi
+                            </button>
+                        </div>
+                    </div>
+
                     <p v-if="fieldErrors.lines" class="text-xs text-rose-600">{{ fieldErrors.lines }}</p>
 
                     <div
@@ -672,12 +1193,13 @@ async function handleSubmit() {
                                 <label class="block text-[11px] font-medium text-slate-600">Item Bahan</label>
                                 <select
                                     v-model="line.component_stock_item_id"
-                                    class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                                    :disabled="componentLoading && componentOptions.length === 0"
+                                    class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm disabled:bg-slate-100"
                                     :data-testid="`bom-line-item-${idx}`"
                                     @change="onComponentChange(idx)"
                                 >
                                     <option value="">-- Pilih Bahan --</option>
-                                    <option v-for="item in Array.from(stockItemsById.values())" :key="item.id" :value="String(item.id)">
+                                    <option v-for="item in componentOptions" :key="item.id" :value="String(item.id)">
                                         {{ formatStockItemLabel(item) }}
                                     </option>
                                 </select>
@@ -692,12 +1214,12 @@ async function handleSubmit() {
                                         v-model="line.quantity"
                                         type="text"
                                         inputmode="decimal"
-                                        :placeholder="stockItemsById.get(parsePositiveSafeId(line.component_stock_item_id))?.allows_fraction ? 'Contoh: 4 atau 2,5' : 'Contoh: 4'"
+                                        :placeholder="componentItemsById.get(parsePositiveSafeId(line.component_stock_item_id))?.allows_fraction ? 'Contoh: 4 atau 2,5' : 'Contoh: 4'"
                                         class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm tabular-nums"
                                         :data-testid="`bom-line-qty-${idx}`"
                                     />
                                     <span class="shrink-0 text-xs font-medium text-slate-600">
-                                        {{ stockItemsById.get(parsePositiveSafeId(line.component_stock_item_id))?.stock_unit?.code || '-' }}
+                                        {{ componentItemsById.get(parsePositiveSafeId(line.component_stock_item_id))?.stock_unit?.code || '-' }}
                                     </span>
                                 </div>
                                 <p v-if="lineErrors[idx]?.quantity" class="mt-1 text-xs text-rose-600">{{ lineErrors[idx].quantity }}</p>
@@ -735,7 +1257,7 @@ async function handleSubmit() {
                     data-testid="bom-submit-btn"
                     @click="handleSubmit"
                 >
-                    {{ submitting ? 'Menyimpan...' : (!isEdit && activePending ? 'Ulangi Kirim (UUID Asli)' : (isEdit ? 'Simpan Perubahan' : 'Simpan Draft BOM')) }}
+                    {{ submitting ? 'Menyimpan...' : (!isEdit && activePending ? 'Ulangi Kirim (UUID Asli)' : (isEdit ? 'Simpan Perubahan' : createActionLabel)) }}
                 </button>
             </div>
         </div>

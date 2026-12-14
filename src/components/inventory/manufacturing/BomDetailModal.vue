@@ -8,7 +8,15 @@ import {
 } from '../../../services/manufacturingServices.js'
 import { extractApiError } from '../../../services/stockInventoryServices.js'
 import { formatStockQuantity } from '../../../utils/stockQuantity.js'
-import { getBomStatusMeta, isUnknownManufacturingOutcome } from '../../../utils/manufacturing.js'
+import {
+    getBomStatusMeta,
+    formatBomRevisionLabel,
+    getBomActivateActionLabel,
+    getBomConfirmActivateLabel,
+    getBomRetireActionLabel,
+    getBomConfirmRetireLabel,
+    isUnknownManufacturingOutcome,
+} from '../../../utils/manufacturing.js'
 import { showSuccess, showError } from '../../../utils/swal.js'
 
 const props = defineProps({
@@ -37,6 +45,11 @@ let historySeq = 0
 let activeLookupSeq = 0
 
 const statusMeta = computed(() => getBomStatusMeta(props.bom?.status))
+const bomRevisionLabel = computed(() => formatBomRevisionLabel(props.bom?.revision))
+const activateActionLabel = computed(() => getBomActivateActionLabel(props.bom?.revision))
+const confirmActivateLabel = computed(() => getBomConfirmActivateLabel(props.bom?.revision))
+const retireActionLabel = computed(() => getBomRetireActionLabel(props.bom?.revision))
+const confirmRetireLabel = computed(() => getBomConfirmRetireLabel(props.bom?.revision))
 const canEditThis = computed(() => props.canManageDraft && props.bom?.status === 'draft')
 const canActivateThis = computed(() => props.canManageStatus && props.bom?.status === 'draft')
 const canRetireThis = computed(() => props.canManageStatus && props.bom?.status === 'active')
@@ -130,12 +143,13 @@ async function confirmActivate() {
             expected_active_bom_id: reqExpectedActiveId,
         })
         if (!isSameContext()) return
-        showSuccess('Revisi BOM diaktifkan', `Revisi #${updated.revision} sekarang berstatus Aktif.`)
+        const revLabel = formatBomRevisionLabel(updated.revision)
+        showSuccess(`${revLabel} diaktifkan`, `${revLabel} sekarang berstatus Aktif.`)
         resetPanels()
         emit('updated', { bom: updated, companyId: reqCompanyId })
     } catch (err) {
         if (!isSameContext()) return
-        const parsed = extractApiError(err, 'Gagal mengaktifkan revisi BOM.')
+        const parsed = extractApiError(err, 'Gagal mengaktifkan BOM.')
         if (parsed.status === 409) {
             conflictNotice.value = parsed.message || 'Versi BOM atau revisi aktif telah berubah. Muat ulang dan konfirmasi ulang.'
             activatePanelOpen.value = false
@@ -171,12 +185,13 @@ async function confirmRetire() {
             expected_version: reqVersion,
         })
         if (!isSameContext()) return
-        showSuccess('Revisi BOM dihentikan', `Revisi #${updated.revision} sekarang berstatus Pensiun.`)
+        const revLabel = formatBomRevisionLabel(updated.revision)
+        showSuccess(`${revLabel} dihentikan`, `${revLabel} sekarang berstatus Pensiun.`)
         resetPanels()
         emit('updated', { bom: updated, companyId: reqCompanyId })
     } catch (err) {
         if (!isSameContext()) return
-        const parsed = extractApiError(err, 'Gagal menghentikan revisi BOM.')
+        const parsed = extractApiError(err, 'Gagal menghentikan BOM.')
         if (parsed.status === 409) {
             conflictNotice.value = parsed.message || 'Versi atau status BOM telah berubah. Muat ulang detail terlebih dahulu.'
             retirePanelOpen.value = false
@@ -210,14 +225,11 @@ async function confirmRetire() {
             <div class="flex items-start justify-between gap-4 border-b border-slate-100 pb-4">
                 <div>
                     <div class="flex flex-wrap items-center gap-2">
-                        <h2 class="text-lg font-semibold text-slate-900">
-                            BOM {{ bom.product_stock_item?.item?.code || `#${bom.product_stock_item_id}` }} — Revisi #{{ bom.revision }}
+                        <h2 class="text-lg font-semibold text-slate-900" data-testid="bom-detail-title">
+                            {{ bom.product_stock_item?.item?.code || `#${bom.product_stock_item_id}` }} — <span data-testid="bom-detail-revision">{{ bomRevisionLabel }}</span>
                         </h2>
                         <span :class="['inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium', statusMeta.badgeClass]" data-testid="bom-detail-status">
                             {{ statusMeta.label }}
-                        </span>
-                        <span class="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600">
-                            v{{ bom.version }}
                         </span>
                     </div>
                     <p class="mt-1 text-sm text-slate-600">
@@ -274,9 +286,9 @@ async function confirmRetire() {
 
                 <!-- Activate confirmation panel -->
                 <div v-if="activatePanelOpen" class="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-sm" data-testid="bom-activate-panel">
-                    <h3 class="font-semibold text-emerald-900">Konfirmasi Aktivasi Revisi #{{ bom.revision }}</h3>
+                    <h3 class="font-semibold text-emerald-900" data-testid="bom-activate-panel-title">Konfirmasi Aktivasi {{ bomRevisionLabel }}</h3>
                     <p v-if="activeLookupState === 'loading'" class="mt-1 text-xs text-emerald-800">
-                        Memeriksa revisi aktif produk saat ini...
+                        Memeriksa BOM aktif produk saat ini...
                     </p>
                     <div v-else-if="activeLookupState === 'error'" class="mt-2 space-y-2 text-xs text-rose-700">
                         <p>{{ activeLookupError }}</p>
@@ -286,10 +298,10 @@ async function confirmRetire() {
                     </div>
                     <div v-else class="mt-1 space-y-3 text-xs text-emerald-900">
                         <p v-if="activeBomToReplace" data-testid="bom-activate-replace-info">
-                            Revisi aktif saat ini adalah <strong>Revisi #{{ activeBomToReplace.revision }} (ID #{{ activeBomToReplace.id }})</strong> dan akan otomatis dipensiunkan dalam transaksi yang sama.
+                            BOM aktif saat ini adalah <strong>{{ formatBomRevisionLabel(activeBomToReplace.revision) }} (ID #{{ activeBomToReplace.id }})</strong> dan akan otomatis dipensiunkan dalam transaksi yang sama.
                         </p>
                         <p v-else data-testid="bom-activate-no-active-info">
-                            Belum ada revisi aktif untuk produk ini (<code>expected_active_bom_id = null</code>). Revisi #{{ bom.revision }} akan menjadi revisi aktif pertama.
+                            Saat ini tidak ada BOM aktif untuk produk ini. {{ bomRevisionLabel }} akan menjadi BOM aktif.
                         </p>
                         <div class="flex flex-wrap gap-2">
                             <button
@@ -299,7 +311,7 @@ async function confirmRetire() {
                                 data-testid="bom-confirm-activate-btn"
                                 @click="confirmActivate"
                             >
-                                {{ actionSubmitting ? 'Memproses...' : 'Ya, Aktifkan Revisi' }}
+                                {{ actionSubmitting ? 'Memproses...' : confirmActivateLabel }}
                             </button>
                             <button
                                 type="button"
@@ -315,9 +327,9 @@ async function confirmRetire() {
 
                 <!-- Retire confirmation panel -->
                 <div v-if="retirePanelOpen" class="rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-sm" data-testid="bom-retire-panel">
-                    <h3 class="font-semibold text-amber-900">Konfirmasi Penghentian Revisi #{{ bom.revision }}</h3>
+                    <h3 class="font-semibold text-amber-900" data-testid="bom-retire-panel-title">Konfirmasi Penghentian {{ bomRevisionLabel }}</h3>
                     <p class="mt-1 text-xs text-amber-800">
-                        Revisi aktif ini akan diubah menjadi Pensiun (tidak dapat diaktifkan kembali). Produk sementara tidak memiliki revisi aktif sampai revisi baru diaktifkan.
+                        {{ bomRevisionLabel }} yang sedang aktif akan diubah menjadi Pensiun (tidak dapat diaktifkan kembali). Produk sementara tidak memiliki BOM aktif sampai resep baru diaktifkan.
                     </p>
                     <div class="mt-3 flex flex-wrap gap-2">
                         <button
@@ -327,7 +339,7 @@ async function confirmRetire() {
                             data-testid="bom-confirm-retire-btn"
                             @click="confirmRetire"
                         >
-                            {{ actionSubmitting ? 'Memproses...' : 'Ya, Hentikan Revisi' }}
+                            {{ actionSubmitting ? 'Memproses...' : confirmRetireLabel }}
                         </button>
                         <button
                             type="button"
@@ -371,8 +383,8 @@ async function confirmRetire() {
 
                 <!-- Revision history -->
                 <div>
-                    <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-600">Histori Revisi Produk Ini</h3>
-                    <p v-if="revisionsLoading" class="text-xs text-slate-500">Memuat histori revisi...</p>
+                    <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-600">Histori BOM Produk Ini</h3>
+                    <p v-if="revisionsLoading" class="text-xs text-slate-500">Memuat histori BOM...</p>
                     <div v-else class="flex flex-wrap gap-2">
                         <button
                             v-for="rev in revisions"
@@ -380,9 +392,10 @@ async function confirmRetire() {
                             type="button"
                             class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition"
                             :class="Number(rev.id) === Number(bom.id) ? 'border-blue-600 bg-blue-50 text-blue-800' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'"
+                            :data-testid="`bom-history-chip-${rev.id}`"
                             @click="emit('reload', rev.id)"
                         >
-                            <span>Rev #{{ rev.revision }}</span>
+                            <span>{{ formatBomRevisionLabel(rev.revision) }}</span>
                             <span :class="['rounded-full border px-1.5 py-0.5 text-[10px]', getBomStatusMeta(rev.status).badgeClass]">
                                 {{ getBomStatusMeta(rev.status).label }}
                             </span>
@@ -410,7 +423,7 @@ async function confirmRetire() {
                         data-testid="bom-open-activate-btn"
                         @click="openActivateConfirmation"
                     >
-                        <CheckCircle2 class="size-3.5" /> Aktifkan Revisi
+                        <CheckCircle2 class="size-3.5" /> {{ activateActionLabel }}
                     </button>
                     <button
                         v-if="canRetireThis"
@@ -419,7 +432,7 @@ async function confirmRetire() {
                         data-testid="bom-open-retire-btn"
                         @click="retirePanelOpen = true; activatePanelOpen = false"
                     >
-                        <Archive class="size-3.5" /> Hentikan Revisi
+                        <Archive class="size-3.5" /> {{ retireActionLabel }}
                     </button>
                 </div>
                 <button

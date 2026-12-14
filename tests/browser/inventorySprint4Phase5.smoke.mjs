@@ -85,6 +85,8 @@ function makeStatefulBackend() {
     let releases = []
 
     const companyId = 10
+    const primaryCompany = { id: companyId, code: 'PSI', name: 'PT Padma Soode Indonesia' }
+    const otherCompany = { id: 11, code: 'CMP-B', name: 'PT Pilot B' }
     const poBase = () => ({
         id: 1,
         po_number: 'PO-2026-S4P5-01',
@@ -327,6 +329,32 @@ function makeStatefulBackend() {
             }
             if (path === '/api/v1/purchase-orders/1/shipments' && method === 'GET') {
                 return route.fulfill({ status: 200, json: { success: true, data: shipmentsPayload() } })
+            }
+            if (path === '/api/v1/companies/search' && method === 'GET') {
+                const search = (url.searchParams.get('search') || '').toLowerCase()
+                const companies = [otherCompany, primaryCompany]
+                const data = companies.filter(({ code, name }) => `${code} ${name}`.toLowerCase().includes(search))
+                return route.fulfill({ status: 200, json: { data } })
+            }
+            if (path === `/api/v1/inventory/companies/${companyId}/purchase-order-shipments/pending-receipts` && method === 'GET') {
+                const summary = receiptSummaryPayload()
+                const search = url.searchParams.get('search') || ''
+                const pending = Number(summary.shipment_summary[0].remaining_quantity) > 0
+                    && summary.purchase_order.po_number.includes(search)
+                const data = pending ? [{
+                    ...summary.shipment,
+                    po_number: summary.purchase_order.po_number,
+                    supplier_name: summary.purchase_order.supplier_name,
+                    estimated_arrival_date: '2026-11-30',
+                }] : []
+                return route.fulfill({ status: 200, json: { data, total: data.length, company: primaryCompany } })
+            }
+            if (path === `/api/v1/inventory/companies/${companyId}/goods-receipts` && method === 'GET') {
+                return route.fulfill({ status: 200, json: { data: receipts, meta: { total: receipts.length }, company: primaryCompany } })
+            }
+            if (path === '/api/v1/inventory/companies/11/goods-receipts' && method === 'GET') {
+                const data = [{ id: 92, grn_number: 'GRN-FILTER-B', status: 'completed' }]
+                return route.fulfill({ status: 200, json: { data, meta: { total: 1 }, company: otherCompany } })
             }
             if (path === `/api/v1/inventory/companies/${companyId}/purchase-order-shipments/14/receipt-summary` && method === 'GET') {
                 return route.fulfill({ status: 200, json: { success: true, data: receiptSummaryPayload() } })
@@ -709,7 +737,63 @@ try {
         try {
         await page.goto(baseUrl)
 
-        // 1. Warehouse (create + read) opens PO Detail -> Pengiriman -> clicks "Catat Penerimaan PO"
+        // A restored company scope has a stable label before the selector is opened.
+        await page.evaluate(() => {
+            window.setAuthUser({
+                id: 99,
+                account_type: 'employee',
+                employee: { company_id: 11, company: { id: 11, name: 'PT Pilot B' } },
+                roles: ['Super Admin'],
+                all_permissions: ['goods-receipts.read'],
+            })
+            return window.navigateTo({ name: 'user.inventory.goods-receipts', query: { view: 'po-history', company_id: '10' } })
+        })
+        await page.getByText('Belum ada dokumen penerimaan PO yang cocok.').waitFor()
+        const companyPicker = page.getByRole('button', { name: 'Perusahaan', exact: true })
+        assert.equal((await companyPicker.innerText()).trim(), 'PSI · PT Padma Soode Indonesia')
+        const receiptReadsBeforeOpen = apiTrace.filter((entry) => /\/companies\/\d+\/goods-receipts$/.test(entry))
+        await companyPicker.click()
+        await page.getByRole('option', { name: 'CMP-B · PT Pilot B' }).waitFor()
+        assert.equal((await companyPicker.innerText()).trim(), 'PSI · PT Padma Soode Indonesia')
+        assert.equal(await page.getByRole('option', { name: 'PSI · PT Padma Soode Indonesia' }).getAttribute('aria-selected'), 'true')
+        await Promise.all([
+            page.waitForResponse((response) => response.url().includes('/api/v1/companies/search?search=CMP-B')),
+            page.getByRole('combobox').fill('CMP-B'),
+        ])
+        const otherOption = page.getByRole('option', { name: 'CMP-B · PT Pilot B' })
+        await otherOption.waitFor()
+        assert.equal(await otherOption.getAttribute('aria-selected'), 'false')
+        assert.equal((await companyPicker.innerText()).trim(), 'PSI · PT Padma Soode Indonesia')
+        assert.deepEqual(apiTrace.filter((entry) => /\/companies\/\d+\/goods-receipts$/.test(entry)), receiptReadsBeforeOpen)
+
+        await Promise.all([
+            page.waitForResponse((response) => response.url().includes('/companies/11/goods-receipts')),
+            otherOption.click(),
+        ])
+        const otherReceiptLink = page.getByRole('link', { name: 'Lihat GRN-FILTER-B' })
+        await otherReceiptLink.waitFor()
+        assert.equal(await otherReceiptLink.getAttribute('href'), '/inventory/companies/11/goods-receipts/92?from=inventory-receipts')
+        assert.equal((await companyPicker.innerText()).trim(), 'CMP-B · PT Pilot B')
+
+        await page.evaluate(() => window.navigateTo({ name: 'user.inventory.goods-receipts', query: { view: 'pending-po', company_id: '10' } }))
+        await page.getByText('PO-2026-S4P5-01', { exact: true }).waitFor()
+        assert.equal((await companyPicker.innerText()).trim(), 'PSI · PT Padma Soode Indonesia')
+        await page.evaluate(() => window.navigateTo({ name: 'user.dashboard' }))
+
+        await page.evaluate(() => {
+            window.setAuthUser({
+                id: 110,
+                account_type: 'employee',
+                employee: { company_id: 10, company: { id: 10, name: 'PT Pilot A' } },
+                roles: [],
+                all_permissions: ['goods-receipts.read'],
+            })
+            return window.navigateTo({ name: 'user.inventory.goods-receipts' })
+        })
+        await page.getByText('PO-2026-S4P5-01', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('link', { name: 'Catat penerimaan SHP-2026-0001' }).count(), 0)
+
+        // 1. Warehouse (create + read, no Purchasing permissions) opens the Inventory receipt queue.
         await page.evaluate(() => {
             window.setAuthUser({
                 id: 101,
@@ -718,14 +802,22 @@ try {
                 roles: [],
                 all_permissions: ['goods-receipts.create', 'goods-receipts.read'],
             })
-            return window.navigateTo({ name: 'user.purchasing.orders.detail', params: { id: 1 }, query: { tab: 'delivery' } })
+            return window.navigateTo({ name: 'user.inventory.goods-receipts' })
         })
 
-        const recordLink = page.getByRole('link', { name: 'Catat Penerimaan PO' })
+        await page.getByText('PO-2026-S4P5-01', { exact: true }).waitFor()
+        const search = page.getByRole('textbox', { name: 'Cari kiriman PO' })
+        await search.fill('PO-UNKNOWN')
+        await page.getByText('Tidak ada kiriman PO yang menunggu penerimaan.').waitFor()
+        await search.fill('PO-2026-S4P5-01')
+        const recordLink = page.getByRole('link', { name: 'Catat penerimaan SHP-2026-0001' })
         await recordLink.waitFor({ timeout: 10000 })
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `${viewport.name}: receipt queue overflow`)
         await recordLink.click()
 
         await page.getByRole('heading', { name: 'Catat Penerimaan Barang PO' }).waitFor()
+        await page.getByRole('button', { name: 'Kembali ke Penerimaan Barang' }).click()
+        await recordLink.click()
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `${viewport.name}: create GR overflow`)
 
         // Fill LOT-10 (10 accepted, 0 rejected) and LOT-18 (18 accepted, 2 rejected + reason)
@@ -748,6 +840,16 @@ try {
         const uuids = backend.getCapturedGrUuids()
         assert.equal(uuids.length, 2, 'Expected 2 POST attempts for retry')
         assert.equal(uuids[0], uuids[1], 'Retry MUST reuse identical client_request_id')
+
+        await page.getByRole('link', { name: /Buka Detail GRN-2026-0091/ }).click()
+        await page.getByRole('heading', { name: 'GRN-2026-0091' }).waitFor()
+        await page.getByRole('button', { name: 'Kembali', exact: true }).click()
+        await page.getByRole('link', { name: 'Lihat GRN-2026-0091' }).click()
+        await page.getByRole('heading', { name: 'GRN-2026-0091' }).waitFor()
+        await page.getByRole('button', { name: 'Kembali', exact: true }).click()
+        await page.getByRole('button', { name: 'Menunggu Penerimaan PO' }).click()
+        await page.getByText('Tidak ada kiriman PO yang menunggu penerimaan.').waitFor()
+        assert.equal(apiTrace.some((entry) => entry.includes('/api/v1/purchase-orders/')), false)
 
         // 2. Purchasing (rfq.create only) checks PO Detail -> sees 0 kg remaining physical, 22 kg remaining PO, NO Catat Penerimaan button
         await page.evaluate(() => {
@@ -1117,7 +1219,7 @@ try {
         await page.locator('[data-menu="customsQueue"]').waitFor()
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `${viewport.name}: Inventory home overflow`)
 
-        await page.evaluate(() => window.navigateTo({ name: 'user.inventory.goods-receipts' }))
+        await page.evaluate(() => window.navigateTo({ name: 'user.inventory.goods-receipts', query: { view: 'direct-purchase' } }))
         await page.locator('text=GRN-DP-0501 >> visible=true').first().waitFor()
         await page.getByRole('button', { name: 'Serah Terima Borongan (BAST)' }).waitFor()
         await page.getByRole('button', { name: 'Catat Penerimaan Barang Baru' }).waitFor()

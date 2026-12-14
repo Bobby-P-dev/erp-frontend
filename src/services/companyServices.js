@@ -18,8 +18,14 @@ export const updateCompanies = async (id, data) => {
     return response.data
 }
 
-export const searchCompanies = async (search = '') => {
-    const response = await api.get(`/api/v1/companies/search?search=${search}`)
+export const searchCompanies = async (search = '', config = {}) => {
+    const response = await api.get('/api/v1/companies/search', {
+        ...config,
+        params: {
+            search,
+            ...(config?.params || {}),
+        },
+    })
 
     return response.data
 }

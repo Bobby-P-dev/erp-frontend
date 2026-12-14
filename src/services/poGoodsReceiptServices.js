@@ -112,6 +112,22 @@ export function canReverseSupplierReturn(authStore) {
     return hasAnyStrictPermission(authStore, [PO_GR_PERMISSIONS.supplierReturnReverse])
 }
 
+export async function listPendingPoReceiptShipments(companyId, params) {
+    const response = await api.get(
+        `/api/v1/inventory/companies/${companyId}/purchase-order-shipments/pending-receipts`,
+        { params }
+    )
+    return response.data
+}
+
+export async function listPoGoodsReceipts(companyId, params) {
+    const response = await api.get(
+        `/api/v1/inventory/companies/${companyId}/goods-receipts`,
+        { params }
+    )
+    return response.data
+}
+
 export async function getPoShipmentReceiptSummary(companyId, shipmentId) {
     const response = await api.get(
         `/api/v1/inventory/companies/${companyId}/purchase-order-shipments/${shipmentId}/receipt-summary`

@@ -12,9 +12,19 @@ import {
     canManageManufacturingWorkOrderStatus,
     canLookupInventoryCatalog,
     normalizePaginatedResponse,
+    BOM_PRODUCT_ITEM_TYPE,
+    listManufacturingBoms,
+    listCatalogStockItems,
 } from '../src/services/manufacturingServices.js'
+import api from '../src/services/api.js'
 
 import {
+    isInitialBomRevision,
+    formatBomRevisionLabel,
+    getBomActivateActionLabel,
+    getBomConfirmActivateLabel,
+    getBomRetireActionLabel,
+    getBomConfirmRetireLabel,
     parseScaledDecimal4,
     normalizeDecimal4String,
     formatEditableDecimal,
@@ -400,4 +410,113 @@ test('shouldClearPendingCreateOnError preserves pending on replay 403/404 and cl
     assert.equal(isReplayAccessBlockedOutcome({ status: 404 }), true)
     assert.equal(isReplayAccessBlockedOutcome({ status: 422 }), false)
     assert.equal(isReplayAccessBlockedOutcome({ status: 503 }), false)
+})
+
+test('listCatalogStockItems forwards item_type, search, pagination, and AbortSignal while filtering unknown params', async () => {
+    assert.equal(BOM_PRODUCT_ITEM_TYPE, 'Finished Goods')
+
+    const originalGet = api.get
+    const calls = []
+    api.get = async (url, config) => {
+        calls.push({ url, config })
+        return {
+            data: {
+                data: [
+                    {
+                        id: 42,
+                        item: { id: 9, code: 'FG-ZERO', name: 'Panel Nol', item_type: 'Finished Goods' },
+                        unit: { id: 1, code: 'PCS', name: 'Pieces' },
+                        allows_fraction: false,
+                    },
+                ],
+                meta: { current_page: 2, last_page: 3, per_page: 25, total: 60, from: 26, to: 50 },
+                links: {},
+            },
+        }
+    }
+
+    try {
+        const controller = new AbortController()
+        const res = await listCatalogStockItems(
+            7,
+            { search: 'FG', item_type: BOM_PRODUCT_ITEM_TYPE, page: 2, per_page: 25, disallowed: 'x' },
+            { signal: controller.signal },
+        )
+
+        assert.equal(calls.length, 1)
+        assert.equal(calls[0].url, '/api/v1/inventory/companies/7/stock-items')
+        assert.deepEqual(calls[0].config.params, {
+            search: 'FG',
+            item_type: 'Finished Goods',
+            page: 2,
+            per_page: 25,
+        })
+        assert.equal(calls[0].config.signal, controller.signal)
+        assert.equal(res.data[0].stock_unit_id, 1)
+        assert.equal(res.data[0].stock_unit.code, 'PCS')
+        assert.equal(res.data[0].item.item_type, 'Finished Goods')
+        assert.equal(res.meta.current_page, 2)
+        assert.equal(res.meta.last_page, 3)
+    } finally {
+        api.get = originalGet
+    }
+})
+
+test('BOM revision labels map revision 1 to BOM Awal and revision >= 2 to Revisi N', () => {
+    assert.equal(isInitialBomRevision(1), true)
+    assert.equal(isInitialBomRevision('1'), true)
+    assert.equal(isInitialBomRevision(2), false)
+    assert.equal(isInitialBomRevision(null), false)
+
+    assert.equal(formatBomRevisionLabel(1), 'BOM Awal')
+    assert.equal(formatBomRevisionLabel('1'), 'BOM Awal')
+    assert.equal(formatBomRevisionLabel(2), 'Revisi 2')
+    assert.equal(formatBomRevisionLabel(12), 'Revisi 12')
+    assert.equal(formatBomRevisionLabel(0), '-')
+    assert.equal(formatBomRevisionLabel(null), '-')
+
+    assert.equal(getBomActivateActionLabel(1), 'Aktifkan BOM')
+    assert.equal(getBomActivateActionLabel(2), 'Aktifkan Revisi')
+    assert.equal(getBomConfirmActivateLabel(1), 'Ya, Aktifkan BOM')
+    assert.equal(getBomConfirmActivateLabel(2), 'Ya, Aktifkan Revisi')
+    assert.equal(getBomRetireActionLabel(1), 'Hentikan BOM')
+    assert.equal(getBomRetireActionLabel(2), 'Hentikan Revisi')
+    assert.equal(getBomConfirmRetireLabel(1), 'Ya, Hentikan BOM')
+    assert.equal(getBomConfirmRetireLabel(2), 'Ya, Hentikan Revisi')
+})
+
+test('listManufacturingBoms forwards AbortSignal and product_stock_item_id without status filter for full history lookup', async () => {
+    const originalGet = api.get
+    const calls = []
+    api.get = async (url, config) => {
+        calls.push({ url, config })
+        return {
+            data: {
+                data: [{ id: 15, revision: 1, status: 'retired', version: 3 }],
+                meta: { current_page: 1, last_page: 1, per_page: 1, total: 1, from: 1, to: 1 },
+                links: {},
+            },
+        }
+    }
+
+    try {
+        const controller = new AbortController()
+        const res = await listManufacturingBoms(
+            4,
+            { product_stock_item_id: 99, per_page: 1, extra: 'ignored' },
+            { signal: controller.signal },
+        )
+
+        assert.equal(calls.length, 1)
+        assert.equal(calls[0].url, '/api/v1/inventory/companies/4/boms')
+        assert.deepEqual(calls[0].config.params, {
+            product_stock_item_id: 99,
+            per_page: 1,
+        })
+        assert.equal(calls[0].config.signal, controller.signal)
+        assert.equal(res.meta.total, 1)
+        assert.equal(res.data[0].status, 'retired')
+    } finally {
+        api.get = originalGet
+    }
 })

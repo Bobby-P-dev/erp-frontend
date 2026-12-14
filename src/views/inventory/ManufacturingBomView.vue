@@ -1,5 +1,6 @@
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { useRoute } from 'vue-router'
 import { Layers, Plus, RefreshCw, AlertCircle, Building2, Eye } from '@lucide/vue'
 import BaseBreadcrumb from '../../components/ui/BaseBreadcrumb.vue'
 import BomFormModal from '../../components/inventory/manufacturing/BomFormModal.vue'
@@ -21,6 +22,7 @@ import { extractApiError } from '../../services/stockInventoryServices.js'
 import { formatStockQuantity } from '../../utils/stockQuantity.js'
 import {
     getBomStatusMeta,
+    formatBomRevisionLabel,
     loadPendingCreate,
     clearPendingCreate,
     markPendingCreateUncertain,
@@ -32,6 +34,7 @@ import {
 } from '../../utils/manufacturing.js'
 import { showSuccess, showError } from '../../utils/swal.js'
 
+const route = useRoute()
 const authStore = useAuthStore()
 
 const userId = computed(() => authStore.user?.id ?? null)
@@ -257,9 +260,10 @@ async function retryPendingCreate() {
         if (!isSameContext(reqUserId, reqCompanyId, reqEpoch)) return
 
         pendingReplayError.value = ''
+        const revLabel = formatBomRevisionLabel(result.data.revision)
         showSuccess(
-            result.status === 200 ? 'Draft BOM dipulihkan (Replay)' : 'Draft BOM berhasil dibuat',
-            `Revisi #${result.data.revision} terkonfirmasi dengan UUID asli.`
+            result.status === 200 ? `${revLabel} dipulihkan (Replay)` : `${revLabel} berhasil dibuat`,
+            `${revLabel} terkonfirmasi dengan UUID asli.`
         )
         await fetchBoms(1)
         if (!isSameContext(reqUserId, reqCompanyId, reqEpoch)) return
@@ -308,6 +312,39 @@ watch(companyId, (nextCid, prevCid) => {
     fetchBoms(1)
 })
 
+function resolveTargetCompanyId() {
+    const queryCid = parsePositiveSafeId(route.query?.company_id)
+    if (isSuperAdmin.value && queryCid && companies.value.some((c) => Number(c.id) === queryCid)) {
+        return queryCid
+    }
+    return ownCompanyId.value || companies.value[0]?.id || null
+}
+
+async function openDeepLinkedBomFromQuery() {
+    const queryBomId = parsePositiveSafeId(route.query?.bom_id)
+    if (!queryBomId) return
+    const activeCid = parsePositiveSafeId(companyId.value)
+    if (!activeCid) return
+    const queryCid = parsePositiveSafeId(route.query?.company_id)
+    if (queryCid && queryCid !== activeCid) return
+    await openDetail({ bomId: queryBomId, companyId: activeCid })
+}
+
+watch(
+    () => [route.query?.company_id, route.query?.bom_id],
+    async ([nextQueryCid, nextQueryBomId]) => {
+        if (!companyId.value) return
+        const targetBomId = parsePositiveSafeId(nextQueryBomId)
+        if (!targetBomId) return
+        const requestedCid = parsePositiveSafeId(nextQueryCid)
+        if (isSuperAdmin.value && requestedCid && companies.value.some((c) => Number(c.id) === requestedCid) && String(requestedCid) !== String(companyId.value)) {
+            companyId.value = String(requestedCid)
+            await nextTick()
+        }
+        await openDeepLinkedBomFromQuery()
+    }
+)
+
 onMounted(async () => {
     if (isSuperAdmin.value) {
         try {
@@ -318,12 +355,11 @@ onMounted(async () => {
             companies.value = []
         }
     }
-    const defaultCid = ownCompanyId.value || companies.value[0]?.id || ''
+    const defaultCid = resolveTargetCompanyId()
     companyId.value = defaultCid ? String(defaultCid) : ''
     if (companyId.value) {
-        bindPendingSync()
-        fetchCatalogOptions()
-        fetchBoms(1)
+        await nextTick()
+        await openDeepLinkedBomFromQuery()
     }
 })
 
@@ -365,7 +401,7 @@ onBeforeUnmount(() => {
                     data-testid="bom-create-btn"
                     @click="openCreateModal"
                 >
-                    <Plus class="size-4" /> Buat Draft BOM
+                    <Plus class="size-4" /> Buat BOM
                 </button>
             </div>
         </div>
@@ -473,7 +509,6 @@ onBeforeUnmount(() => {
                             <th class="px-4 py-3">Revisi</th>
                             <th class="px-4 py-3 text-right">Kuantitas Dasar</th>
                             <th class="px-4 py-3">Status</th>
-                            <th class="px-4 py-3">Versi</th>
                             <th class="px-4 py-3 text-right">Aksi</th>
                         </tr>
                     </thead>
@@ -483,7 +518,7 @@ onBeforeUnmount(() => {
                                 <div class="font-medium text-slate-900">{{ row.product_stock_item?.item?.code || `#${row.product_stock_item_id}` }}</div>
                                 <div class="text-xs text-slate-500">{{ row.product_stock_item?.item?.name || '-' }}</div>
                             </td>
-                            <td class="px-4 py-3 font-medium text-slate-800">Rev #{{ row.revision }}</td>
+                            <td class="px-4 py-3 font-medium text-slate-800" :data-testid="`bom-row-revision-${row.id}`">{{ formatBomRevisionLabel(row.revision) }}</td>
                             <td class="px-4 py-3 text-right tabular-nums text-slate-800" :data-testid="`bom-row-base-qty-${row.id}`">
                                 {{ formatStockQuantity(row.base_output_quantity, row.product_unit?.code || '') }}
                             </td>
@@ -492,7 +527,6 @@ onBeforeUnmount(() => {
                                     {{ getBomStatusMeta(row.status).label }}
                                 </span>
                             </td>
-                            <td class="px-4 py-3 text-xs text-slate-500">v{{ row.version }}</td>
                             <td class="px-4 py-3 text-right">
                                 <button
                                     type="button"

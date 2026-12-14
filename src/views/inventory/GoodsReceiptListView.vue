@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import BaseBreadcrumb from '../../components/ui/BaseBreadcrumb.vue'
 import BaseButton from '../../components/ui/BaseButton.vue'
 import BaseTable from '../../components/ui/BaseTable.vue'
@@ -12,11 +13,13 @@ import RecordGoodsReceiptModal from '../../components/inventory/RecordGoodsRecei
 import GoodsReceiptHandoverModal from '../../components/inventory/GoodsReceiptHandoverModal.vue'
 import GoodsBulkHandoverModal from '../../components/inventory/GoodsBulkHandoverModal.vue'
 import GoodsReceiptPreviewModal from '../../components/inventory/GoodsReceiptPreviewModal.vue'
+import PoGoodsReceiptWorkspace from '../../components/inventory/PoGoodsReceiptWorkspace.vue'
 
 import { useAuthStore } from '../../stores/auth.js'
 import { useDataTable } from '../../composables/useDataTable.js'
 import { useFormatter } from '../../composables/useFormatter.js'
 import { getGoodsReceipts } from '../../services/inventoryServices.js'
+import { canReadPoGoodsReceipt, canReadPoReceiptSummary } from '../../services/poGoodsReceiptServices.js'
 import { summarizeGoodsReceiptPhysicalByUnit } from '../../utils/goodsReceiptDisplay.js'
 import {
     AlertTriangle,
@@ -34,6 +37,19 @@ import {
 
 const authStore = useAuthStore()
 const { formatDate, formatDateTime } = useFormatter()
+const route = useRoute()
+const router = useRouter()
+const views = computed(() => [
+    ...(canReadPoReceiptSummary(authStore) ? [{ id: 'pending-po', label: 'Menunggu Penerimaan PO' }] : []),
+    ...(canReadPoGoodsReceipt(authStore) ? [{ id: 'po-history', label: 'Riwayat Penerimaan PO' }] : []),
+    { id: 'direct-purchase', label: 'Direct Purchase dan BAST' },
+])
+const activeView = computed(() => views.value.find((view) => view.id === route.query.view)?.id ?? views.value[0].id)
+const isDirectPurchase = computed(() => activeView.value === 'direct-purchase')
+
+function selectView(view) {
+    router.replace({ query: { ...route.query, view } })
+}
 
 // 1. Data Table Composable
 const {
@@ -62,6 +78,7 @@ const {
             handover_status: ''
         },
         initialPerPage: 10,
+        immediate: false,
         errorMessage: 'Gagal memuat daftar penerimaan barang.'
     }
 )
@@ -99,13 +116,15 @@ const closePreview = () => {
     previewReceiptId.value = null
 }
 
-watch(contextSignature, () => {
+watch([contextSignature, isDirectPurchase], () => {
     previewReceiptId.value = null
     previewTriggerEl.value = null
     showHandoverModal.value = false
     handoverTarget.value = null
-    fetchData(1)
-})
+    showRecordModal.value = false
+    showBulkHandoverModal.value = false
+    if (isDirectPurchase.value) fetchData(1)
+}, { immediate: true })
 
 // 3. Metrics & Tabs
 const kpiMetrics = computed(() => ({
@@ -148,12 +167,12 @@ const getItemPhysicalSummary = (item) => summarizeGoodsReceiptPhysicalByUnit(ite
                         Penerimaan Barang (Goods Receipts)
                     </h1>
                     <p class="text-sm text-slate-500 mt-1">
-                        Pencatatan barang fisik yang tiba di gudang, verifikasi surat jalan, dan serah terima ke pemohon.
+                        Catat kiriman PO dari supplier dan kelola penerimaan pembelian langsung.
                     </p>
                 </div>
             </div>
 
-            <div class="flex flex-wrap items-center gap-2.5 shrink-0">
+            <div v-if="isDirectPurchase" class="flex flex-wrap items-center gap-2.5 shrink-0">
                 <button
                     type="button"
                     @click="showBulkHandoverModal = true"
@@ -174,6 +193,22 @@ const getItemPhysicalSummary = (item) => summarizeGoodsReceiptPhysicalByUnit(ite
             </div>
         </div>
 
+        <div v-if="views.length > 1" class="flex flex-wrap gap-2" role="group" aria-label="Jenis penerimaan">
+            <BaseButton
+                v-for="view in views"
+                :key="view.id"
+                type="button"
+                :variant="activeView === view.id ? 'primary' : 'secondary'"
+                :aria-pressed="activeView === view.id"
+                @click="selectView(view.id)"
+            >
+                {{ view.label }}
+            </BaseButton>
+        </div>
+
+        <PoGoodsReceiptWorkspace v-if="!isDirectPurchase" :history="activeView === 'po-history'" />
+
+        <template v-else>
         <!-- 2. KPI Metrics Bar (3 Cards aligned neatly in grid) -->
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <KpiCard
@@ -495,6 +530,7 @@ const getItemPhysicalSummary = (item) => summarizeGoodsReceiptPhysicalByUnit(ite
             v-model="showBulkHandoverModal"
             @saved="fetchData(pagination.current_page)"
         />
+        </template>
     </div>
 </template>
 

@@ -438,7 +438,7 @@ try {
         await page.evaluate((u) => window.setAuthUser(u), superAdmin)
 
         // 1 + 2. GoodsReceiptListView: KPI 3 cards only, unit-aware quantities, fail on page 2 + search + filter -> retry retains ALL active context!
-        await page.evaluate(() => window.navigateTo({ name: 'user.inventory.goods-receipts' }))
+        await page.evaluate(() => window.navigateTo({ name: 'user.inventory.goods-receipts', query: { view: 'direct-purchase' } }))
         await page.locator('text=GRN-DP-2026-0501').first().waitFor()
         assert.equal(await page.getByText('Total Fisik Unit Diterima').count(), 0, 'Total Fisik Unit Diterima KPI must be removed')
         await page.getByText('100 PCS Baik').first().waitFor()
@@ -448,7 +448,15 @@ try {
 
         // Apply filter + search, then fail navigating to page 2
         await page.getByLabel('Filter kondisi fisik').selectOption('completed')
-        await page.getByLabel('Cari penerimaan barang').fill('GRN-RETRY')
+        await Promise.all([
+            page.waitForResponse((response) => {
+                const url = new URL(response.url())
+                return url.pathname === '/api/v1/inventory/goods-receipts'
+                    && url.searchParams.get('search') === 'GRN-RETRY'
+                    && url.searchParams.get('status') === 'completed'
+            }),
+            page.getByLabel('Cari penerimaan barang').fill('GRN-RETRY'),
+        ])
         await page.locator('text=GRN-DP-2026-0501').first().waitFor()
         fixture.state.failNextList = true
         await page.getByRole('button', { name: '2', exact: true }).click()

@@ -29,8 +29,10 @@ import { extractApiError } from '../../../services/stockInventoryServices.js'
 import { formatStockQuantity } from '../../../utils/stockQuantity.js'
 import {
     getWoStatusMeta,
+    formatBomRevisionLabel,
     isUnknownManufacturingOutcome,
     parseScaledDecimal4,
+    parsePositiveSafeId,
 } from '../../../utils/manufacturing.js'
 import {
     resolveWorkOrderCapabilities,
@@ -74,6 +76,15 @@ let previousFocusId = null
 let previousBodyOverflow = ''
 
 const statusMeta = computed(() => getWoStatusMeta(props.workOrder?.status))
+const bomRevisionLabel = computed(() => formatBomRevisionLabel(props.workOrder?.bom_revision))
+const bomDetailLinkLocation = computed(() => {
+    const query = {}
+    const cid = parsePositiveSafeId(props.workOrder?.company_id ?? props.companyId)
+    const bid = parsePositiveSafeId(props.workOrder?.bom_id)
+    if (cid) query.company_id = String(cid)
+    if (bid) query.bom_id = String(bid)
+    return { name: 'user.inventory.boms', query }
+})
 const capabilities = computed(() => resolveWorkOrderCapabilities(props.workOrder))
 const closeBlockers = computed(() => getWorkOrderCloseBlockers(props.workOrder))
 const availabilitySummary = computed(() => summarizeWorkOrderAvailability(props.workOrder))
@@ -561,7 +572,7 @@ async function executeTransition(mode) {
                     <div v-if="confirmMode === 'release'" class="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-xs text-emerald-900" data-testid="wo-confirm-release-panel">
                         <p class="font-semibold">Konfirmasi Rilis {{ workOrder.wo_number }}</p>
                         <p class="mt-1">
-                            Snapshot revisi BOM #{{ workOrder.bom_revision }} dan target {{ formatStockQuantity(workOrder.target_quantity, workOrder.product_unit_code || '') }} akan dikunci sebagai Work Order dirilis. Rilis belum mereservasi maupun memutasi stok.
+                            Snapshot {{ bomRevisionLabel }} dan target {{ formatStockQuantity(workOrder.target_quantity, workOrder.product_unit_code || '') }} akan dikunci sebagai Work Order dirilis. Rilis belum mereservasi maupun memutasi stok.
                         </p>
                         <div class="mt-3 flex gap-2">
                             <button
@@ -688,11 +699,11 @@ async function executeTransition(mode) {
                                 <div>
                                     <p class="text-xs text-slate-500">Revisi BOM (Snapshot)</p>
                                     <p class="mt-0.5 font-medium text-slate-900" data-testid="wo-detail-bom-rev">
-                                        Rev #{{ workOrder.bom_revision }} (Dasar {{ formatStockQuantity(workOrder.bom_base_output_quantity, workOrder.product_unit_code || '') }})
+                                        {{ bomRevisionLabel }} (Dasar {{ formatStockQuantity(workOrder.bom_base_output_quantity, workOrder.product_unit_code || '') }})
                                     </p>
                                     <RouterLink
                                         v-if="canViewBoms"
-                                        :to="{ name: 'user.inventory.boms' }"
+                                        :to="bomDetailLinkLocation"
                                         class="mt-0.5 inline-flex items-center gap-1 text-xs font-medium text-[#014BAA] hover:underline"
                                         data-testid="wo-bom-link"
                                     >

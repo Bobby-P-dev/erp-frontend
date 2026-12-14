@@ -58,6 +58,8 @@ Gunakan [prinsip desain aplikasi internal](guides/design-principles.md): clean, 
 
 ## Catatan perubahan
 
+- [Purchasing — Form Pembelian Langsung kembali tampil, 2026-12-12](changes/2026-12-12-direct-purchase-form-preview-fix.md). Form, validasi, dan dialog pengajuan terverifikasi di Chromium dengan Super Admin 1. Sebanyak 414 tes unit dan build lulus.
+
 - [RFQ — Batas langsung jumlah PR dari penawaran, 2026-11-16](changes/2026-11-16-rfq-pr-quantity-input-limit.md). Input dibatasi sisa kebutuhan/penawaran dan pembagian supplier; 8 tes unit, build dan browser desktop/ponsel lulus. UAT/deployment belum diverifikasi.
 
 - [RFQ — Reset supplier ketika barang berubah, 2026-11-16](changes/2026-11-16-rfq-supplier-reset-on-item-change.md). Pilihan/filter direset dan rekomendasi diperbarui; edit jumlah/harga tetap mempertahankan supplier. Build dan browser fixture desktop/ponsel lulus. UAT/deployment belum diverifikasi.

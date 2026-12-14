@@ -2,6 +2,7 @@ import { isActiveInternalEmployee } from './purchaseOrderDestination.js'
 import {
     canAssignCustomsDocument,
     canReadCustomsQueue,
+    canReadPoGoodsReceipt,
     canReadQcQueue,
 } from '../services/poGoodsReceiptServices.js'
 
@@ -140,6 +141,13 @@ function buildCompanyFallbackQuery(routeQuery, fallbackCompanyId, isSuperAdmin) 
     return company ? { company_id: company } : {}
 }
 
+export function inventoryReceiptListTarget(view, companyId) {
+    const company = parsePositiveIntString(companyId)
+    const query = { view }
+    if (company) query.company_id = company
+    return { name: 'user.inventory.goods-receipts', query }
+}
+
 /**
  * Resolves permission-safe return destination for `PoGoodsReceiptDetailView`.
  * Preserves QC/Exim queue filters/search/page/company across reloads and handles
@@ -159,6 +167,10 @@ export function resolvePoGrBackTarget({ routeQuery = {}, receipt = null, authSto
     const canExim = canReadCustomsQueue(authStore)
     const canAssignBc = canAssignCustomsDocument(authStore)
     const canPo = canReadPurchaseOrderDetail(authStore)
+
+    if (from === 'inventory-receipts' && canReadPoGoodsReceipt(authStore)) {
+        return inventoryReceiptListTarget('po-history', isSuperAdmin ? fallbackCompanyId : null)
+    }
 
     if ((from === 'qc-queue' || from === 'qc') && canQc) {
         const restored = parseQcQueueRouteQuery(routeQuery)
