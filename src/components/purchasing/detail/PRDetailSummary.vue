@@ -8,6 +8,7 @@ import {
     Route
 } from '@lucide/vue'
 import { formatCurrency, formatDate } from '../../../composables/useFormatter.js'
+import ReferenceSourceDisplay from '../ReferenceSourceDisplay.vue'
 
 const props = defineProps({
     item: {
@@ -178,11 +179,16 @@ const totalLabel = computed(() => {
                         {{ item.direct_purchase_terms?.payment_terms || 'Belum diisi' }}
                     </p>
                 </div>
-                <div>
-                    <span class="text-xs font-medium text-slate-500 block">Referensi Harga / PO</span>
-                    <p class="font-medium text-slate-800 mt-0.5 break-words">
-                        {{ item.direct_purchase_terms?.reference || 'Belum diisi' }}
-                    </p>
+                <div class="min-w-0">
+                    <span class="text-xs font-medium text-slate-500 block">Sumber Referensi</span>
+                    <div class="mt-0.5">
+                        <ReferenceSourceDisplay
+                            :reference-source="item.reference_source || null"
+                            :legacy-reference="item.direct_purchase_terms?.reference || ''"
+                            :pr-id="item.id || null"
+                            compact
+                        />
+                    </div>
                 </div>
                 <div>
                     <span class="text-xs font-medium text-slate-500 block">Alamat Pengiriman</span>

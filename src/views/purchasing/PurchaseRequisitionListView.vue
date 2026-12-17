@@ -1,6 +1,6 @@
 <script setup>
 import { ref } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 import BaseBreadcrumb from '../../components/ui/BaseBreadcrumb.vue'
 import BaseTable from '../../components/ui/BaseTable.vue'
 import TableDocumentCell from '../../components/ui/TableDocumentCell.vue'
@@ -18,7 +18,8 @@ import {
     submitPurchaseRequisition,
     deletePurchaseRequisition
 } from '../../services/purchaseRequisitionServices.js'
-import { showLoading, showSuccess, showError, showConfirm } from '../../utils/swal.js'
+import { showLoading, showSuccess, showError, showConfirm, closeSwal } from '../../utils/swal.js'
+import { extractFirstReferenceSubmitError } from '../../utils/purchaseRequisitionReference.js'
 import {
     ShoppingBag,
     Plus,
@@ -125,6 +126,8 @@ const handleDeletePR = async (pr) => {
     }
 }
 
+const router = useRouter()
+
 const handleSubmitPR = async (pr) => {
     if (pr.status === 'draft') {
         submittingPR.value = pr
@@ -150,7 +153,23 @@ const handleSubmitPR = async (pr) => {
                 showDetailModal.value = false
             }
         } catch (error) {
-            showError('Gagal!', 'Terjadi kesalahan saat mengajukan PR.', error)
+            const parsed = extractFirstReferenceSubmitError(error)
+            const canEdit = pr.can_be_edited ?? ['draft', 'revision_requested'].includes(pr.status)
+            if (parsed.isReferenceError && canEdit) {
+                closeSwal()
+                const goToEdit = await showConfirm(
+                    'Sumber Referensi Belum Lengkap',
+                    parsed.message,
+                    'Lengkapi di Form Edit',
+                    'Tutup'
+                )
+                if (goToEdit) {
+                    if (showDetailModal.value) showDetailModal.value = false
+                    router.push({ name: 'user.purchasing.requisitions.edit', params: { id: pr.id } })
+                }
+            } else {
+                showError('Gagal!', parsed.message || 'Terjadi kesalahan saat mengajukan PR.', error)
+            }
         }
     }
 }

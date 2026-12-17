@@ -4,13 +4,14 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE_PATH || 'playwri
 const harness = `import { createApp, h, ref } from 'vue';
 import Route from '/src/components/purchasing/requisition/form/PRProcurementRouteSection.vue';
 import Orders from '/src/components/purchasing/RequisitionPurchaseOrders.vue';
+import GlobalAlertDialog from '/src/components/ui/GlobalAlertDialog.vue';
 import api from '/src/services/api.js'; import '/src/style.css';
 api.defaults.baseURL = location.origin;
 createApp({ setup() {
  const form = ref({ company_id: 1, procurement_route: 'standard', direct_supplier_id: null, direct_supplier_name: '', direct_purchase_terms: {reference:'', payment_terms:'', delivery_address:''} });
  window.form = form;
  const item = ref({ id: 18, status: 'approved', procurement_route: 'direct_supplier', source_po_groups: [{ supplier_quotation_id: null, supplier_name: 'Repeat Supplier', line_count: 1, quotation_number: 'Previous PO', can_create: true, orders: [] }] });
- return () => h('main', { class: 'p-4 space-y-6' }, [h(Route, {form: form.value}), h(Orders, {item: item.value, onUpdated: value => item.value = value})]);
+ return () => h('main', { class: 'p-4 space-y-6' }, [h(Route, {form: form.value}), h(Orders, {item: item.value, onUpdated: value => item.value = value}), h(GlobalAlertDialog)]);
 } }).mount('#app');`
 const server = await createServer({ server: { host: '127.0.0.1', port: 0 }, plugins: [{
     name: 'direct-requisition-test',
@@ -48,13 +49,12 @@ try {
         await page.getByRole('combobox', { name: 'Pilih supplier tujuan' }).click()
         await page.getByRole('button', { name: 'Repeat Supplier', exact: true }).click()
         assert.equal(await page.evaluate(() => window.form.value.direct_supplier_id), 7)
-        await page.getByLabel('Referensi harga / PO sebelumnya').fill('PO lama')
         await page.getByLabel('Ketentuan pembayaran').fill('Net 30')
         await page.getByLabel('Alamat pengiriman').fill('Gudang Bekasi')
         await page.getByRole('combobox', { name: 'Pilih supplier tujuan' }).click()
         await page.getByRole('button', { name: 'Alternate Supplier', exact: true }).click()
         assert.equal(await page.evaluate(() => window.form.value.direct_supplier_id), 8)
-        assert.equal(await page.evaluate(() => window.form.value.direct_purchase_terms.reference), 'PO lama')
+        assert.equal(await page.evaluate(() => window.form.value.direct_purchase_terms.reference), '')
         assert.equal(await page.evaluate(() => window.form.value.direct_purchase_terms.payment_terms), 'Net 30')
         assert.equal(await page.evaluate(() => window.form.value.direct_purchase_terms.delivery_address), 'Gudang Bekasi')
         assert.equal(searches[0].searchParams.get('company_id'), '1')

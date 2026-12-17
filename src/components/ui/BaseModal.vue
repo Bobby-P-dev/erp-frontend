@@ -1,5 +1,5 @@
 <script setup>
-import { computed, watch, onMounted, onUnmounted } from 'vue'
+import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
 import { X } from '@lucide/vue'
 
 const props = defineProps({
@@ -82,10 +82,35 @@ const onBackdropClick = () => {
     }
 }
 
-const onKeydown = (e) => {
-    if (props.closeOnEscape && e.key === 'Escape' && props.modelValue) {
-        close()
+const modalRootRef = ref(null)
+
+const hasTopmostOverlayAbove = (eventTarget) => {
+    if (typeof document === 'undefined' || !modalRootRef.value) {
+        return false
     }
+    if (eventTarget instanceof Element) {
+        const closestDialog = eventTarget.closest('[role="dialog"], [role="alertdialog"], dialog[open]')
+        if (closestDialog && !modalRootRef.value.contains(closestDialog)) {
+            return true
+        }
+    }
+    const openOverlays = Array.from(
+        document.querySelectorAll(
+            '[data-base-modal-root="true"], [data-slot="dialog-content"][data-state="open"], [data-slot="alert-dialog-content"][data-state="open"], dialog[open]'
+        )
+    )
+    const myIndex = openOverlays.indexOf(modalRootRef.value)
+    return myIndex !== -1 && myIndex < openOverlays.length - 1
+}
+
+const onKeydown = (e) => {
+    if (!props.closeOnEscape || e.key !== 'Escape' || !props.modelValue || e.defaultPrevented) {
+        return
+    }
+    if (hasTopmostOverlayAbove(e.target)) {
+        return
+    }
+    close()
 }
 
 watch(() => props.modelValue, (isOpen) => {
@@ -126,6 +151,8 @@ onUnmounted(() => {
         >
             <div
                 v-if="modelValue"
+                ref="modalRootRef"
+                data-base-modal-root="true"
                 :class="[
                     'fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 overflow-y-auto',
                     showBackdrop ? 'bg-slate-950/60' : ''

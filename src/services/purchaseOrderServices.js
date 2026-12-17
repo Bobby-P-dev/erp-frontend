@@ -8,9 +8,9 @@ import api from './api.js'
  * @param {object} filters (status, supplier_id, rfq_id, procurement_plan_id, per_page)
  * @returns {Promise<object>}
  */
-export const getPurchaseOrders = async (search = '', page = 1, filters = {}) => {
+export const getPurchaseOrders = async (search = '', page = 1, filters = {}, config = {}) => {
     const params = new URLSearchParams()
-    if (search) params.append('search', search)
+    if (search !== '' && search !== null && search !== undefined) params.append('search', String(search))
     if (page) params.append('page', page)
     for (const key in filters) {
         if (filters[key] !== null && filters[key] !== undefined && filters[key] !== '') {
@@ -18,8 +18,36 @@ export const getPurchaseOrders = async (search = '', page = 1, filters = {}) => 
         }
     }
     const queryString = params.toString() ? `?${params.toString()}` : ''
-    const response = await api.get(`/api/v1/purchase-orders${queryString}`)
+    const response = await api.get(`/api/v1/purchase-orders${queryString}`, config)
     return response.data
+}
+
+export const getPurchaseOrderReferences = async ({
+    companyId,
+    supplierId,
+    search = '',
+    page = 1,
+    perPage = 10,
+    signal,
+} = {}) => {
+    const normalizedSearch = typeof search === 'string'
+        ? search.trim()
+        : (search === 0 ? '0' : '')
+
+    return getPurchaseOrders(
+        normalizedSearch,
+        page,
+        {
+            reference_only: true,
+            company_id: Number(companyId),
+            supplier_id: Number(supplierId),
+            per_page: perPage,
+        },
+        {
+            ...(signal ? { signal } : {}),
+            skipGlobalLoader: true,
+        }
+    )
 }
 
 /**

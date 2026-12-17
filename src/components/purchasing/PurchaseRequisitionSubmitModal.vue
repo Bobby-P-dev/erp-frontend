@@ -1,14 +1,17 @@
 <script setup>
 import { computed, nextTick, ref, useId, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { Check, ChevronDown, GitBranch, Layers, Loader2, RefreshCw, Search, Send, X } from '@lucide/vue'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import BaseModal from '../ui/BaseModal.vue'
 import ApprovalStepper from '../approval/ApprovalStepper.vue'
 import { getApprovalConfigurations } from '../../services/approval/approvalConfigServices.js'
 import { submitPurchaseRequisition } from '../../services/purchaseRequisitionServices.js'
+import { extractFirstReferenceSubmitError } from '../../utils/purchaseRequisitionReference.js'
 
 const props = defineProps({ modelValue: Boolean, item: { type: Object, default: null } })
 const emit = defineEmits(['update:modelValue', 'submitted'])
+const router = useRouter()
 
 const triggerId = useId()
 const listboxId = useId()
@@ -21,6 +24,7 @@ const listboxRef = ref(null)
 const loading = ref(false)
 const submitting = ref(false)
 const error = ref('')
+const needsReferenceEdit = ref(false)
 let loadVersion = 0
 
 const selected = computed(() =>
@@ -142,15 +146,25 @@ const submit = async () => {
     if (loading.value || submitting.value || !selected.value || !props.item?.id) return
     submitting.value = true
     error.value = ''
+    needsReferenceEdit.value = false
     try {
         await submitPurchaseRequisition(props.item.id, { approval_configuration_id: selected.value.id })
         emit('submitted', props.item)
         emit('update:modelValue', false)
     } catch (err) {
-        error.value = err.response?.data?.message || 'PR belum berhasil diajukan. Periksa workflow lalu coba lagi.'
+        const parsed = extractFirstReferenceSubmitError(err)
+        error.value = parsed.message || 'PR belum berhasil diajukan. Periksa workflow lalu coba lagi.'
+        const canEdit = props.item?.can_be_edited ?? ['draft', 'revision_requested'].includes(props.item?.status)
+        needsReferenceEdit.value = Boolean(parsed.isReferenceError && canEdit)
     } finally {
         submitting.value = false
     }
+}
+
+const openEditForm = () => {
+    if (!props.item?.id) return
+    emit('update:modelValue', false)
+    router.push({ name: 'user.purchasing.requisitions.edit', params: { id: props.item.id } })
 }
 </script>
 
@@ -327,8 +341,16 @@ const submit = async () => {
                 </div>
             </template>
 
-            <div v-if="error" role="alert" class="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
-                {{ error }}
+            <div v-if="error" role="alert" class="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 space-y-2.5">
+                <p>{{ error }}</p>
+                <button
+                    v-if="needsReferenceEdit"
+                    type="button"
+                    class="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-100 focus-visible:outline-2 focus-visible:outline-rose-600"
+                    @click="openEditForm"
+                >
+                    Lengkapi di Form Edit
+                </button>
             </div>
 
             <button v-if="!loading && !configurations.length" type="button"

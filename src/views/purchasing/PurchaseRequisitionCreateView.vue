@@ -30,6 +30,12 @@ const {
     isLoadingMeta,
     isLoadingPr,
     isSubmitting,
+    isConfirmingSubmit,
+    pdfUploadStage,
+    pdfUploadStageMessage,
+    pdfUploadError,
+    pdfRetryState,
+    isSaveRecoveryLocked,
     currentStep,
     stepMeta,
     currenciesList,
@@ -80,6 +86,7 @@ const {
     nextStep,
     prevStep,
     handleSubmit,
+    retryPdfOperation,
 } = usePurchaseRequisitionForm()
 
 onMounted(() => {
@@ -182,7 +189,20 @@ onMounted(() => {
 
         <!-- FORM UTAMA -->
         <form v-else @submit.prevent="handleSubmit('submit')" class="space-y-6">
-            <PRProcurementRouteSection v-if="currentStep === 1" :form="form" :errors="errors" />
+            <fieldset :disabled="isSaveRecoveryLocked" class="min-w-0 space-y-6 border-0 p-0 m-0">
+                <PRProcurementRouteSection
+                    v-if="currentStep === 1"
+                    :form="form"
+                    :errors="errors"
+                    :pr-id="$route.params.id || null"
+                    :pdf-upload-stage="pdfUploadStage"
+                    :pdf-upload-stage-message="pdfUploadStageMessage"
+                    :pdf-upload-error="pdfUploadError"
+                    :pdf-retry-state="pdfRetryState"
+                    :is-submitting="isSubmitting || isConfirmingSubmit"
+                    :is-save-recovery-locked="isSaveRecoveryLocked"
+                    @retry-pdf="retryPdfOperation"
+                />
             <!-- LANGKAH 1: INFO PENGAJUAN -->
             <PRHeaderSection
                 v-show="currentStep === 1"
@@ -230,6 +250,7 @@ onMounted(() => {
             <PRReviewSection
                 v-show="currentStep === 3"
                 :form="form"
+                :pr-id="$route.params.id || null"
                 :items-catalog="itemsCatalog"
                 :units-list="unitsList"
                 :selected-workflow="selectedWorkflow"
@@ -241,6 +262,43 @@ onMounted(() => {
                 :format-display-date="formatDisplayDate"
                 @go-to-step="goToStep"
             />
+            </fieldset>
+
+            <!-- Status unggah / pemulihan simpan (di luar fieldset agar tombol Coba simpan lagi selalu aktif) -->
+            <div v-if="currentStep !== 1 || isSaveRecoveryLocked" role="status" aria-live="polite" aria-atomic="true" class="min-h-0">
+                <div
+                    v-if="pdfUploadStageMessage"
+                    class="flex items-center gap-2.5 rounded-xl border border-blue-200 bg-blue-50/90 px-4 py-3 text-sm font-medium text-[#014BAA]"
+                >
+                    <Loader2 class="size-4 shrink-0 animate-spin" aria-hidden="true" />
+                    <span>{{ pdfUploadStageMessage }}</span>
+                </div>
+            </div>
+            <div
+                v-if="(currentStep !== 1 || isSaveRecoveryLocked) && (pdfRetryState || pdfUploadError)"
+                role="alert"
+                class="space-y-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3.5 text-sm text-amber-950"
+            >
+                <p class="leading-relaxed">{{ pdfRetryState?.message || pdfUploadError }}</p>
+                <div v-if="pdfRetryState?.label || pdfRetryState?.showPrListLink" class="flex flex-wrap items-center gap-2">
+                    <button
+                        v-if="pdfRetryState?.label"
+                        type="button"
+                        :disabled="isSubmitting || isConfirmingSubmit"
+                        class="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-amber-400 bg-white px-3.5 py-2 text-sm font-semibold text-amber-950 hover:bg-amber-100 disabled:opacity-60"
+                        @click="retryPdfOperation"
+                    >
+                        <span>{{ pdfRetryState.label }}</span>
+                    </button>
+                    <router-link
+                        v-if="pdfRetryState?.showPrListLink"
+                        :to="{ name: 'user.purchasing.requisitions' }"
+                        class="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-50"
+                    >
+                        <span>Periksa Daftar PR</span>
+                    </router-link>
+                </div>
+            </div>
         </form>
 
         <!-- BILAH AKSI (STICKY ACTION BAR) -->
@@ -255,7 +313,7 @@ onMounted(() => {
                     v-if="currentStep > 1"
                     variant="secondary"
                     size="md"
-                    :disabled="isSubmitting"
+                    :disabled="isSubmitting || isConfirmingSubmit || isSaveRecoveryLocked"
                     @click="prevStep"
                 >
                     <span class="inline-flex items-center gap-2">
@@ -266,7 +324,7 @@ onMounted(() => {
                 <BaseButton
                     variant="secondary"
                     size="md"
-                    :disabled="isSubmitting"
+                    :disabled="isSubmitting || isConfirmingSubmit || isSaveRecoveryLocked"
                     @click="handleSubmit('draft')"
                 >
                     <span class="inline-flex items-center gap-2">
@@ -278,7 +336,7 @@ onMounted(() => {
                     v-if="currentStep < 3"
                     variant="primary"
                     size="md"
-                    :disabled="isSubmitting"
+                    :disabled="isSubmitting || isConfirmingSubmit || isSaveRecoveryLocked"
                     @click="nextStep"
                 >
                     <span class="inline-flex items-center gap-2">
@@ -290,7 +348,7 @@ onMounted(() => {
                     v-else
                     variant="primary"
                     size="md"
-                    :disabled="isSubmitting"
+                    :disabled="isSubmitting || isConfirmingSubmit || isSaveRecoveryLocked"
                     @click="handleSubmit('submit')"
                 >
                     <span class="inline-flex items-center gap-2">

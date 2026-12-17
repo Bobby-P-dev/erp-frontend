@@ -1,10 +1,13 @@
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import {
     createPurchaseRequisition,
     showPurchaseRequisition,
-    updatePurchaseRequisition
+    updatePurchaseRequisition,
+    getPurchaseRequisitionQuotationUploadCapabilities,
+    initiatePurchaseRequisitionQuotationUpload,
+    completePurchaseRequisitionQuotationUpload,
 } from '@/services/purchaseRequisitionServices.js'
 import { getCompanies } from '@/services/companyServices.js'
 import { searchItems } from '@/services/itemServices.js'
@@ -18,6 +21,24 @@ import { searchAccountingSubcategories } from '@/services/accountingSubcategoryS
 import { searchAccountingAccounts } from '@/services/accountingAccountServices.js'
 import { searchCurrencies } from '@/services/currencyServices.js'
 import { showLoading, showSuccess, showError, showConfirm, showToast, closeSwal } from '@/utils/swal.js'
+import {
+    REFERENCE_SOURCE_TYPES,
+    isDirectPurchaseReferenceWithinLimit,
+    validateQuotationPdfFile,
+    resolveReferenceSourcePayload,
+    isReferenceSourceErrorKey,
+} from '@/utils/purchaseRequisitionReference.js'
+import {
+    PRESIGNED_UPLOAD_STAGES,
+    PRESIGNED_STAGE_MESSAGES,
+    buildPresignedContextKey,
+    computeFileSha256,
+    generateClientRequestId,
+    isIsoTimestampExpired,
+    parseRetryAfterSeconds,
+    sanitizeSensitiveErrorMessage,
+    uploadFileToPresignedPost,
+} from '@/utils/presignedQuotationUpload.js'
 
 export function usePurchaseRequisitionForm() {
     const router = useRouter()
@@ -35,6 +56,25 @@ export function usePurchaseRequisitionForm() {
     const existingDivision = ref(null)
     const isLoadingPr = ref(false)
     const stepErrorSummary = ref('')
+
+    // Presigned PDF upload & save-recovery state (strictly in-memory per composable instance)
+    const pdfUploadStage = ref(PRESIGNED_UPLOAD_STAGES.IDLE)
+    const pdfUploadStageMessage = computed(() => PRESIGNED_STAGE_MESSAGES[pdfUploadStage.value] || '')
+    const pdfUploadError = ref('')
+    const pdfRetryState = ref(null)
+    const isConfirmingSubmit = ref(false)
+    const pendingSaveSnapshot = ref(null)
+    const isSaveRecoveryLocked = computed(() => Boolean(pendingSaveSnapshot.value))
+    let activeUploadSession = null
+    let lockedPresignedFile = null
+    let lockedPresignedContextKey = ''
+    let uploadAbortController = null
+    let uploadRunToken = 0
+    let activeSubmitToken = 0
+    let retryAfterUntilMs = 0
+    let isFormUnmounted = false
+    let saveRequestInFlight = false
+    let lastAttemptedActionType = 'draft'
 
     // Wizard state
     const currentStep = ref(1)
@@ -88,6 +128,15 @@ export function usePurchaseRequisitionForm() {
         direct_supplier_id: null,
         direct_supplier_name: '',
         direct_purchase_terms: { payment_terms: '', delivery_address: '', reference: '' },
+        reference_source_mode: REFERENCE_SOURCE_TYPES.NONE,
+        reference_po_id: null,
+        reference_po_number: '',
+        reference_po_can_open: false,
+        reference_note: '',
+        reference_quotation_file: null,
+        reference_local_file: null,
+        reference_remove_quotation_file: false,
+        reference_source_unavailable: '',
         company_id: null,
         division_id: null,
         requester_id: null,
@@ -102,6 +151,37 @@ export function usePurchaseRequisitionForm() {
             createEmptyItemRow()
         ]
     })
+
+    const initialReferenceSnapshot = ref(null)
+
+    const hydrateReferenceSourceFromPr = (pr) => {
+        const refSrc = pr?.reference_source || null
+        const mode = refSrc?.type || REFERENCE_SOURCE_TYPES.NONE
+        form.value.reference_source_mode = mode
+        form.value.reference_po_id = refSrc?.purchase_order?.id ? Number(refSrc.purchase_order.id) : null
+        form.value.reference_po_number = refSrc?.purchase_order?.number || ''
+        form.value.reference_po_can_open = Boolean(refSrc?.purchase_order?.can_open)
+        form.value.reference_note = refSrc?.note || ''
+        form.value.reference_quotation_file = refSrc?.quotation_file || null
+        form.value.reference_local_file = null
+        form.value.reference_remove_quotation_file = false
+
+        if (mode === REFERENCE_SOURCE_TYPES.PURCHASE_ORDER && !refSrc?.purchase_order) {
+            form.value.reference_source_unavailable = 'PO referensi sebelumnya tidak lagi tersedia atau di luar akses akun ini. Pilih PO lain atau ubah sumber referensi.'
+        } else if (mode === REFERENCE_SOURCE_TYPES.SUPPLIER_QUOTATION && !refSrc?.quotation_file && pr?.status !== 'draft') {
+            form.value.reference_source_unavailable = 'PDF penawaran sebelumnya tidak tersedia atau tidak dapat diakses. Unggah PDF baru atau ubah sumber referensi.'
+        } else {
+            form.value.reference_source_unavailable = ''
+        }
+
+        initialReferenceSnapshot.value = {
+            companyId: pr?.company_id || pr?.company?.id || form.value.company_id || null,
+            supplierId: pr?.direct_supplier_id || form.value.direct_supplier_id || null,
+            mode,
+            poId: form.value.reference_po_id,
+            note: form.value.reference_note,
+        }
+    }
 
     // Computeds for Select Options
     const companyOptions = computed(() => {
@@ -367,6 +447,7 @@ export function usePurchaseRequisitionForm() {
             form.value.direct_supplier_id = pr.direct_supplier_id || null
             form.value.direct_supplier_name = pr.direct_supplier?.name || ''
             form.value.direct_purchase_terms = { payment_terms: '', delivery_address: '', reference: '', ...(pr.direct_purchase_terms || {}) }
+            hydrateReferenceSourceFromPr(pr)
             form.value.requester_id = pr.requester_id || pr.requester?.id || authStore.user?.id || null
             form.value.request_date = pr.request_date ? String(pr.request_date).split('T')[0] : today
             form.value.required_date = pr.required_date ? String(pr.required_date).split('T')[0] : nextWeek
@@ -701,6 +782,31 @@ export function usePurchaseRequisitionForm() {
         if (form.value.procurement_route === 'direct_supplier' && !form.value.direct_supplier_id) {
             errs.direct_supplier_id = 'Pilih supplier tujuan terlebih dahulu.'
         }
+        if (form.value.procurement_route === 'direct_supplier') {
+            const refMode = form.value.reference_source_mode || REFERENCE_SOURCE_TYPES.NONE
+            if (refMode === REFERENCE_SOURCE_TYPES.NONE) {
+                if (!isDirectPurchaseReferenceWithinLimit(form.value.direct_purchase_terms?.reference)) {
+                    errs['direct_purchase_terms.reference'] = 'Referensi harga / PO maksimal 255 karakter.'
+                }
+            } else {
+                if (!isDirectPurchaseReferenceWithinLimit(form.value.reference_note)) {
+                    errs['reference_source.note'] = 'Catatan referensi maksimal 255 karakter.'
+                }
+                if (refMode === REFERENCE_SOURCE_TYPES.PURCHASE_ORDER && actionType === 'submit' && !form.value.reference_po_id) {
+                    errs['reference_source.po_id'] = 'Pilih PO sebelumnya terlebih dahulu sebelum mengajukan PR.'
+                }
+                if (refMode === REFERENCE_SOURCE_TYPES.SUPPLIER_QUOTATION) {
+                    if (form.value.reference_local_file) {
+                        const pdfCheck = validateQuotationPdfFile(form.value.reference_local_file)
+                        if (!pdfCheck.valid) {
+                            errs.quotation_pdf = pdfCheck.error
+                        }
+                    } else if (actionType === 'submit' && !(form.value.reference_quotation_file && !form.value.reference_remove_quotation_file)) {
+                        errs.quotation_pdf = 'Unggah PDF penawaran supplier terlebih dahulu sebelum mengajukan PR.'
+                    }
+                }
+            }
+        }
         
         if (!form.value.company_id) {
             form.value.company_id = authStore.profile?.company?.id || authStore.profile?.company_id || (companies.value.length > 0 ? companies.value[0].id : 6)
@@ -784,6 +890,24 @@ export function usePurchaseRequisitionForm() {
             if (form.value.procurement_route === 'direct_supplier' && !form.value.direct_supplier_id) {
                 errs.direct_supplier_id = 'Pilih supplier tujuan terlebih dahulu.'
             }
+            if (form.value.procurement_route === 'direct_supplier') {
+                const refMode = form.value.reference_source_mode || REFERENCE_SOURCE_TYPES.NONE
+                if (refMode === REFERENCE_SOURCE_TYPES.NONE) {
+                    if (!isDirectPurchaseReferenceWithinLimit(form.value.direct_purchase_terms?.reference)) {
+                        errs['direct_purchase_terms.reference'] = 'Referensi harga / PO maksimal 255 karakter.'
+                    }
+                } else {
+                    if (!isDirectPurchaseReferenceWithinLimit(form.value.reference_note)) {
+                        errs['reference_source.note'] = 'Catatan referensi maksimal 255 karakter.'
+                    }
+                    if (refMode === REFERENCE_SOURCE_TYPES.SUPPLIER_QUOTATION && form.value.reference_local_file) {
+                        const pdfCheck = validateQuotationPdfFile(form.value.reference_local_file)
+                        if (!pdfCheck.valid) {
+                            errs.quotation_pdf = pdfCheck.error
+                        }
+                    }
+                }
+            }
             if (!form.value.purpose || !form.value.purpose.trim()) {
                 errs.purpose = 'Tujuan pengadaan (Purpose) wajib diisi.'
             } else if (form.value.purpose.trim().length > 255) {
@@ -795,7 +919,17 @@ export function usePurchaseRequisitionForm() {
                 errs.required_date = 'Tanggal kebutuhan tidak boleh lebih awal dari tanggal permintaan.'
             }
             errors.value = { ...errors.value, ...errs }
-            for (const k of ['direct_supplier_id', 'purpose', 'required_date']) {
+            for (const k of [
+                'direct_supplier_id',
+                'direct_purchase_terms.reference',
+                'reference_source',
+                'reference_source.type',
+                'reference_source.po_id',
+                'reference_source.note',
+                'quotation_pdf',
+                'purpose',
+                'required_date',
+            ]) {
                 if (!errs[k]) delete errors.value[k]
             }
             return Object.keys(errs).length === 0
@@ -842,16 +976,17 @@ export function usePurchaseRequisitionForm() {
         return true
     }
 
-    const focusFirstInvalidField = () => {
+    const focusFirstInvalidField = (delayMs = 100) => {
         setTimeout(() => {
-            const firstErrorEl = document.querySelector('[aria-invalid="true"], [role="alert"], .border-rose-300, .border-rose-400, .border-rose-500, input:invalid')
+            const firstErrorEl = document.querySelector('[aria-invalid="true"]')
+                || document.querySelector('[role="alert"], .border-rose-300, .border-rose-400, .border-rose-500, input:invalid')
             if (firstErrorEl) {
                 firstErrorEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
                 if (typeof firstErrorEl.focus === 'function' && firstErrorEl.tabIndex !== -1) {
                     firstErrorEl.focus({ preventScroll: true })
                 }
             }
-        }, 100)
+        }, delayMs)
     }
 
     const goToStep = (step) => {
@@ -888,11 +1023,407 @@ export function usePurchaseRequisitionForm() {
         goToStep(currentStep.value - 1)
     }
 
-    const handleSubmit = async (actionType = 'submit') => {
-        if (!validateForm(actionType)) {
+    const currentPresignedContextKey = computed(() => buildPresignedContextKey({
+        accountId: authStore.user?.id ?? null,
+        companyId: form.value.company_id ?? null,
+        supplierId: form.value.direct_supplier_id ?? null,
+        procurementRoute: form.value.procurement_route || '',
+        referenceMode: form.value.reference_source_mode || '',
+        prId: editPrId.value ?? null,
+        file: form.value.reference_local_file || null,
+    }))
+
+    const invalidatePresignedState = () => {
+        uploadRunToken++
+        if (uploadAbortController) {
+            uploadAbortController.abort()
+            uploadAbortController = null
+        }
+        // Release submit lock immediately if a pre-save operation (capability/hash/init/upload/complete)
+        // was cancelled by context change; prevent cancelled operations from releasing a newer lock.
+        if (isSubmitting.value && !saveRequestInFlight) {
+            isSubmitting.value = false
+            activeSubmitToken = 0
+        }
+        activeUploadSession = null
+        lockedPresignedFile = null
+        lockedPresignedContextKey = ''
+        pendingSaveSnapshot.value = null
+        retryAfterUntilMs = 0
+        pdfUploadStage.value = PRESIGNED_UPLOAD_STAGES.IDLE
+        pdfUploadError.value = ''
+        pdfRetryState.value = null
+    }
+
+    watch([currentPresignedContextKey, () => form.value.reference_local_file], () => {
+        invalidatePresignedState()
+    })
+
+    onBeforeUnmount(() => {
+        isFormUnmounted = true
+        invalidatePresignedState()
+    })
+
+    const isCanceledError = (err) => (
+        err?.code === 'ERR_CANCELED'
+        || err?.name === 'CanceledError'
+        || err?.name === 'AbortError'
+    )
+
+    const runCompleteVerification = async (uploadId, runToken, signal) => {
+        pdfUploadStage.value = PRESIGNED_UPLOAD_STAGES.VERIFYING
+        const completeRes = await completePurchaseRequisitionQuotationUpload(uploadId, { signal })
+        if (runToken !== uploadRunToken || signal.aborted) {
+            return { aborted: true }
+        }
+        const data = completeRes?.data || {}
+        if (data.upload_id !== uploadId || data.status !== 'ready') {
+            throw Object.assign(
+                new Error('Verifikasi unggahan PDF belum siap. Silakan periksa kembali atau coba lagi.'),
+                { code: 'upload_verification_incomplete' }
+            )
+        }
+        if (activeUploadSession && activeUploadSession.uploadId === uploadId) {
+            activeUploadSession = {
+                ...activeUploadSession,
+                status: 'ready',
+                expiresAt: data.expires_at || activeUploadSession.expiresAt,
+                upload: null,
+            }
+        }
+        return { aborted: false, uploadId }
+    }
+
+    const ensurePresignedQuotationReady = async (quotationPdf, contextKey, runToken, signal, options = {}) => {
+        pdfUploadStage.value = PRESIGNED_UPLOAD_STAGES.PREPARING
+        let autoRecovered410 = Boolean(options.hasAutoRecoveredExpiredSession)
+
+        // 0. If an active presigned session already exists for this exact File & context,
+        //    preserve presigned transport and verify/resume it BEFORE re-checking capabilities.
+        const hasActiveSessionForFile = Boolean(
+            activeUploadSession
+            && activeUploadSession.contextKey === contextKey
+            && activeUploadSession.file === quotationPdf
+            && activeUploadSession.uploadId
+            && activeUploadSession.sha256
+        )
+
+        if (hasActiveSessionForFile) {
+            if (
+                activeUploadSession.status === 'ready'
+                && !isIsoTimestampExpired(activeUploadSession.expiresAt)
+            ) {
+                return { aborted: false, transport: 'presigned', uploadId: activeUploadSession.uploadId }
+            }
+
+            try {
+                const verifyResult = await runCompleteVerification(activeUploadSession.uploadId, runToken, signal)
+                if (verifyResult.aborted) return { aborted: true }
+                return { aborted: false, transport: 'presigned', uploadId: verifyResult.uploadId }
+            } catch (err) {
+                if (runToken !== uploadRunToken || isCanceledError(err)) return { aborted: true }
+                const status = err?.response?.status
+                const code = err?.response?.data?.code
+                if (status === 409 && code === 'upload_object_not_found' && options.allowReuploadAfterVerifyMiss) {
+                    const existingUpload = activeUploadSession.upload
+                    const policyStillValid = existingUpload && !isIsoTimestampExpired(existingUpload.expires_at || activeUploadSession.expiresAt)
+                    if (policyStillValid) {
+                        pdfUploadStage.value = PRESIGNED_UPLOAD_STAGES.UPLOADING
+                        await uploadFileToPresignedPost({
+                            url: existingUpload.url,
+                            fields: existingUpload.fields,
+                            file: quotationPdf,
+                            signal,
+                        })
+                        if (runToken !== uploadRunToken || signal.aborted) return { aborted: true }
+                        const verifyAfterReupload = await runCompleteVerification(activeUploadSession.uploadId, runToken, signal)
+                        if (verifyAfterReupload.aborted) return { aborted: true }
+                        return { aborted: false, transport: 'presigned', uploadId: verifyAfterReupload.uploadId }
+                    }
+                    activeUploadSession = null
+                    throw {
+                        response: {
+                            status: 410,
+                            data: {
+                                code: 'upload_session_expired',
+                                message: 'Sesi unggah PDF tidak dapat dilanjutkan karena kebijakan unggah telah kedaluwarsa.',
+                            },
+                        },
+                    }
+                }
+                if (status === 410 || status === 404) {
+                    activeUploadSession = null
+                    throw {
+                        response: {
+                            status: 410,
+                            data: {
+                                code: code || 'upload_session_expired',
+                                message: err?.response?.data?.message || 'Sesi unggah PDF sebelumnya sudah tidak dapat dilanjutkan.',
+                            },
+                        },
+                    }
+                }
+                throw err
+            }
+        }
+
+        // 1. Check capabilities ONLY for fresh uploads that have not yet entered presigned transport
+        //    for this exact File & context (preserve presigned transport during lost-init retry,
+        //    410 auto-recovery, "Mulai sesi unggah baru", and post-409-disabled retries).
+        const hasPendingInitSessionForFile = Boolean(
+            activeUploadSession
+            && activeUploadSession.contextKey === contextKey
+            && activeUploadSession.file === quotationPdf
+            && activeUploadSession.clientRequestId
+            && activeUploadSession.sha256
+            && !activeUploadSession.uploadId
+        )
+        const isLockedToPresigned = Boolean(
+            lockedPresignedFile === quotationPdf
+            && lockedPresignedContextKey === contextKey
+        )
+        const preservePresignedTransport = Boolean(
+            options.preservePresignedTransport
+            || hasPendingInitSessionForFile
+            || isLockedToPresigned
+        )
+
+        if (!preservePresignedTransport) {
+            let capData = null
+            try {
+                const capRes = await getPurchaseRequisitionQuotationUploadCapabilities({ signal })
+                if (runToken !== uploadRunToken || signal.aborted) return { aborted: true }
+                capData = capRes?.data || null
+            } catch (err) {
+                if (runToken !== uploadRunToken || isCanceledError(err)) return { aborted: true }
+                if (err?.response?.status === 404) {
+                    return { aborted: false, transport: 'multipart' }
+                }
+                throw err
+            }
+
+            if (capData?.transport === 'multipart') {
+                return { aborted: false, transport: 'multipart' }
+            }
+            if (capData?.transport !== 'presigned') {
+                throw Object.assign(
+                    new Error('Konfigurasi unggah PDF dari server tidak dikenali. Silakan coba lagi.'),
+                    { code: 'invalid_capability_response' }
+                )
+            }
+
+            const maxBytes = Number(capData?.max_bytes) > 0 ? Number(capData.max_bytes) : undefined
+            const fileCheck = validateQuotationPdfFile(quotationPdf, maxBytes)
+            if (!fileCheck.valid) {
+                throw {
+                    response: {
+                        status: 422,
+                        data: {
+                            message: fileCheck.error,
+                            errors: { quotation_pdf: [fileCheck.error] },
+                        },
+                    },
+                }
+            }
+
+            lockedPresignedFile = quotationPdf
+            lockedPresignedContextKey = contextKey
+        }
+
+        // 2. Compute SHA-256 once per file (reuse only for the exact same File object instance)
+        let sha256 = options.cachedSha256 || (
+            activeUploadSession
+            && activeUploadSession.contextKey === contextKey
+            && activeUploadSession.file === quotationPdf
+            && activeUploadSession.sha256
+                ? activeUploadSession.sha256
+                : await computeFileSha256(quotationPdf, { signal })
+        )
+
+        if (runToken !== uploadRunToken || signal.aborted) return { aborted: true }
+
+        const isMatchingActiveSession = () => Boolean(
+            activeUploadSession
+            && activeUploadSession.contextKey === contextKey
+            && activeUploadSession.file === quotationPdf
+            && activeUploadSession.sha256 === sha256
+        )
+
+        if (activeUploadSession && !isMatchingActiveSession()) {
+            activeUploadSession = null
+        }
+
+        // 5. Initiate (or idempotently reuse via same client_request_id)
+        const performInitiate = async (forceFreshSession = false) => {
+            pdfUploadStage.value = PRESIGNED_UPLOAD_STAGES.PREPARING
+            const canReuseSession = !forceFreshSession && isMatchingActiveSession()
+            const clientRequestId = (canReuseSession && activeUploadSession.clientRequestId)
+                ? activeUploadSession.clientRequestId
+                : generateClientRequestId()
+
+            activeUploadSession = {
+                contextKey,
+                file: quotationPdf,
+                sha256,
+                clientRequestId,
+                uploadId: canReuseSession ? activeUploadSession.uploadId : null,
+                status: 'pending',
+                expiresAt: null,
+                upload: null,
+            }
+
+            const initPayload = {
+                client_request_id: clientRequestId,
+                company_id: Number(form.value.company_id),
+                supplier_id: Number(form.value.direct_supplier_id),
+                ...(isEditMode.value && editPrId.value ? { purchase_requisition_id: Number(editPrId.value) } : {}),
+                filename: quotationPdf.name,
+                size: Number(quotationPdf.size),
+                sha256,
+            }
+
+            const initRes = await initiatePurchaseRequisitionQuotationUpload(initPayload, { signal })
+            if (runToken !== uploadRunToken || signal.aborted) return { aborted: true }
+            const initData = initRes?.data || {}
+            activeUploadSession = {
+                ...activeUploadSession,
+                uploadId: initData.upload_id,
+                status: initData.status || 'pending',
+                expiresAt: initData.expires_at || null,
+                upload: initData.upload || null,
+            }
+            return { aborted: false, data: initData }
+        }
+
+        let initOutcome
+        try {
+            initOutcome = await performInitiate(false)
+        } catch (err) {
+            if (runToken !== uploadRunToken || isCanceledError(err)) return { aborted: true }
+            if (err?.response?.status === 410 && !autoRecovered410) {
+                autoRecovered410 = true
+                activeUploadSession = null
+                initOutcome = await performInitiate(true)
+            } else {
+                if (err?.response?.status === 410) {
+                    activeUploadSession = null
+                }
+                throw err
+            }
+        }
+        if (initOutcome.aborted) return { aborted: true }
+
+        const initData = initOutcome.data
+        if (initData.status === 'ready') {
+            return { aborted: false, transport: 'presigned', uploadId: initData.upload_id }
+        }
+
+        // 6. Upload directly to storage if server provided presigned POST instructions
+        if (initData.upload) {
+            pdfUploadStage.value = PRESIGNED_UPLOAD_STAGES.UPLOADING
+            try {
+                await uploadFileToPresignedPost({
+                    url: initData.upload.url,
+                    fields: initData.upload.fields,
+                    file: quotationPdf,
+                    signal,
+                })
+            } catch (storageErr) {
+                if (runToken !== uploadRunToken || isCanceledError(storageErr)) return { aborted: true }
+                if (storageErr?.storageConfirmedMissing === false && activeUploadSession?.uploadId) {
+                    // Network dropped during upload — check complete first in case storage received bytes
+                    try {
+                        const recovered = await runCompleteVerification(activeUploadSession.uploadId, runToken, signal)
+                        if (recovered.aborted) return { aborted: true }
+                        return { aborted: false, transport: 'presigned', uploadId: recovered.uploadId }
+                    } catch (verifyErr) {
+                        if (runToken !== uploadRunToken || isCanceledError(verifyErr)) return { aborted: true }
+                        throw verifyErr
+                    }
+                }
+                if (
+                    storageErr?.storageConfirmedMissing === true
+                    && storageErr?.code === 'storage_policy_rejected'
+                    && isIsoTimestampExpired(initData.upload.expires_at || initData.expires_at)
+                ) {
+                    activeUploadSession = null
+                }
+                throw storageErr
+            }
+            if (runToken !== uploadRunToken || signal.aborted) return { aborted: true }
+        }
+
+        // 7. Verify uploaded bytes on ERP backend
+        try {
+            const verifyOutcome = await runCompleteVerification(initData.upload_id, runToken, signal)
+            if (verifyOutcome.aborted) return { aborted: true }
+            return { aborted: false, transport: 'presigned', uploadId: verifyOutcome.uploadId }
+        } catch (err) {
+            if (runToken !== uploadRunToken || isCanceledError(err)) return { aborted: true }
+            if (err?.response?.status === 410) {
+                activeUploadSession = null
+                if (!autoRecovered410) {
+                    // Expired before save became ambiguous — allow at most ONE automatic fresh presigned session
+                    // without re-checking capabilities or falling back to multipart mid-recovery.
+                    return ensurePresignedQuotationReady(quotationPdf, contextKey, runToken, signal, {
+                        ...options,
+                        verifyExistingFirst: false,
+                        hasAutoRecoveredExpiredSession: true,
+                        preservePresignedTransport: true,
+                        cachedSha256: sha256,
+                    })
+                }
+            }
+            throw err
+        }
+    }
+
+    const handleSubmit = async (actionType = 'submit', options = {}) => {
+        if (isSubmitting.value || isConfirmingSubmit.value || isFormUnmounted) return
+
+        const usePendingSnapshot = Boolean(options?.usePendingSnapshot && pendingSaveSnapshot.value)
+
+        // Block normal submit paths while save recovery is locked (user must use Coba simpan lagi or change context)
+        if (pendingSaveSnapshot.value && !usePendingSnapshot) {
+            pdfUploadError.value = pdfRetryState.value?.message
+                || 'Hasil penyimpanan sebelumnya belum pasti. Gunakan "Coba simpan lagi" untuk mengirim ulang data yang sama.'
+            return
+        }
+
+        // Enforce Retry-After cooldown across ALL submit paths (button click, keyboard Enter, retry button)
+        const activeCooldownUntil = Math.max(retryAfterUntilMs, pdfRetryState.value?.retryAfterUntil || 0)
+        if (activeCooldownUntil > Date.now()) {
+            const remaining = Math.ceil((activeCooldownUntil - Date.now()) / 1000)
+            const waitMsg = `Terlalu banyak permintaan. Mohon tunggu ${remaining} detik sebelum mencoba lagi.`
+            pdfUploadError.value = waitMsg
+            if (pdfRetryState.value) {
+                pdfRetryState.value = { ...pdfRetryState.value, message: waitMsg }
+            }
+            return
+        }
+        if (activeCooldownUntil > 0 && activeCooldownUntil <= Date.now()) {
+            retryAfterUntilMs = 0
+        }
+
+        // If a previous 429/error left a verify-first retry state (e.g. during complete), resume from verification
+        // even when triggered via normal Simpan Draft / Kirim Pengajuan PR buttons.
+        const effectiveOptions = (
+            !usePendingSnapshot
+            && pdfRetryState.value?.kind === 'verify'
+            && activeUploadSession?.uploadId
+            && options?.verifyExistingFirst === undefined
+        )
+            ? { ...options, verifyExistingFirst: true, allowReuploadAfterVerifyMiss: true }
+            : options
+
+        lastAttemptedActionType = actionType
+
+        if (!usePendingSnapshot && !validateForm(actionType)) {
             const errorKeys = Object.keys(errors.value)
             const hasStep1Error = errorKeys.some(k =>
-                ['direct_supplier_id', 'purpose', 'required_date', 'company_id', 'division_id', 'approval_configuration_id'].includes(k)
+                ['procurement_route', 'direct_supplier_id', 'purpose', 'required_date', 'company_id', 'division_id', 'approval_configuration_id'].includes(k)
+                || k.startsWith('direct_purchase_terms')
+                || isReferenceSourceErrorKey(k)
             )
             const targetStep = hasStep1Error ? 1 : 2
             markStepTouched(1)
@@ -903,81 +1434,237 @@ export function usePurchaseRequisitionForm() {
             return
         }
         stepErrorSummary.value = ''
+        pdfUploadError.value = ''
 
-        const isSubmitAction = actionType === 'submit'
+        const isSubmitAction = usePendingSnapshot
+            ? pendingSaveSnapshot.value.actionType === 'submit'
+            : actionType === 'submit'
 
-        if (isSubmitAction) {
-            const isRevision = existingPrStatus.value === 'revision_requested'
-            const confirmed = await showConfirm(
-                isRevision ? 'Ajukan Ulang Persetujuan PR?' : 'Ajukan Purchase Requisition?',
-                isRevision
-                    ? 'Seluruh perbaikan dokumen PR ini akan disimpan dan diajukan kembali ke alur persetujuan pimpinan. Lanjutkan?'
-                    : (isEditMode.value
-                        ? 'Perubahan dokumen PR akan disimpan dan langsung diajukan ke alur persetujuan (approval) atasan Anda. Lanjutkan?'
-                        : 'Dokumen PR akan langsung dikirimkan ke alur persetujuan (approval) atasan Anda. Pastikan rincian item dan perkiraan harga sudah benar.'),
-                isRevision ? 'Ya, Ajukan Ulang Sekarang' : 'Ya, Ajukan Sekarang',
-                'Periksa Kembali'
-            )
+        if (isSubmitAction && !options?.skipConfirm && !usePendingSnapshot) {
+            isConfirmingSubmit.value = true
+            let confirmed = false
+            try {
+                const isRevision = existingPrStatus.value === 'revision_requested'
+                confirmed = await showConfirm(
+                    isRevision ? 'Ajukan Ulang Persetujuan PR?' : 'Ajukan Purchase Requisition?',
+                    isRevision
+                        ? 'Seluruh perbaikan dokumen PR ini akan disimpan dan diajukan kembali ke alur persetujuan pimpinan. Lanjutkan?'
+                        : (isEditMode.value
+                            ? 'Perubahan dokumen PR akan disimpan dan langsung diajukan ke alur persetujuan (approval) atasan Anda. Lanjutkan?'
+                            : 'Dokumen PR akan langsung dikirimkan ke alur persetujuan (approval) atasan Anda. Pastikan rincian item dan perkiraan harga sudah benar.'),
+                    isRevision ? 'Ya, Ajukan Ulang Sekarang' : 'Ya, Ajukan Sekarang',
+                    'Periksa Kembali'
+                )
+            } finally {
+                isConfirmingSubmit.value = false
+            }
             if (!confirmed) return
         }
 
+        const runToken = ++uploadRunToken
+        if (uploadAbortController) {
+            uploadAbortController.abort()
+        }
+        const controller = new AbortController()
+        uploadAbortController = controller
+        const startContextKey = currentPresignedContextKey.value
+        const startRouteFullPath = route.fullPath
+        let isPresignedSaveAttempt = usePendingSnapshot
+        let saveStageEntered = usePendingSnapshot
+
         try {
+            activeSubmitToken = runToken
             isSubmitting.value = true
+            pdfRetryState.value = null
             const isRevision = existingPrStatus.value === 'revision_requested'
-            showLoading(
-                isSubmitAction 
-                    ? (isRevision ? 'Menyimpan & mengajukan ulang PR...' : (isEditMode.value ? 'Menyimpan & mengajukan PR...' : 'Mengirimkan pengajuan PR...'))
-                    : (isRevision ? 'Menyimpan perbaikan PR...' : (isEditMode.value ? 'Menyimpan perubahan draft PR...' : 'Menyimpan draft PR...'))
-            )
 
-            const payload = {
-                procurement_route: form.value.procurement_route,
-                direct_supplier_id: form.value.procurement_route === 'direct_supplier' ? form.value.direct_supplier_id : null,
-                direct_purchase_terms: form.value.procurement_route === 'direct_supplier' ? form.value.direct_purchase_terms : null,
-                company_id: form.value.company_id,
-                division_id: form.value.division_id,
-                requester_id: form.value.requester_id || authStore.user?.id,
-                request_date: form.value.request_date,
-                required_date: form.value.required_date,
-                purpose: form.value.purpose.trim(),
-                notes: form.value.notes ? form.value.notes.trim() : null,
-                currency: form.value.currency || 'IDR',
-                exchange_rate: Number(form.value.exchange_rate) || 1,
-                action: isSubmitAction ? 'submit' : 'draft',
-                submit_immediately: isSubmitAction,
-                is_submitted: isSubmitAction,
-                approval_configuration_id: form.value.approval_configuration_id || null,
-                items: form.value.items.map(row => ({
-                    item_id: row.entry_mode === 'catalog' ? row.item_id : null,
-                    item_name: row.entry_mode === 'custom' ? (row.item_name ? row.item_name.trim() : null) : null,
-                    detail_name: row.detail_name ? row.detail_name.trim() : null,
-                    unit_id: row.unit_id,
-                    quantity: Number(row.quantity),
-                    estimated_price: Number(row.estimated_price) || 0,
-                    accounting_category_id: row.accounting_category_id || null,
-                    accounting_subcategory_id: row.accounting_subcategory_id || null,
-                    accounting_account_id: row.accounting_account_id || null,
-                    reference_url: row.reference_url ? row.reference_url.trim() : null,
-                    notes: row.notes ? row.notes.trim() : null
-                }))
-            }
+            let payload
+            let multipartQuotationPdf = null
+            let targetIsEditMode = isEditMode.value
+            let targetPrId = editPrId.value
 
-            let response
-            if (isEditMode.value) {
-                response = await updatePurchaseRequisition(editPrId.value, payload)
+            if (usePendingSnapshot) {
+                const snap = pendingSaveSnapshot.value
+                payload = snap.payload
+                targetIsEditMode = snap.isEditMode
+                targetPrId = snap.prId
+                pdfUploadStage.value = PRESIGNED_UPLOAD_STAGES.SAVING
             } else {
-                response = await createPurchaseRequisition(payload)
+                const isDirect = form.value.procurement_route === 'direct_supplier'
+                const refMode = form.value.reference_source_mode || REFERENCE_SOURCE_TYPES.NONE
+                const quotationPdf = isDirect && refMode === REFERENCE_SOURCE_TYPES.SUPPLIER_QUOTATION
+                    ? form.value.reference_local_file
+                    : null
+
+                let quotationUploadId = null
+
+                if (quotationPdf) {
+                    const prepResult = await ensurePresignedQuotationReady(
+                        quotationPdf,
+                        startContextKey,
+                        runToken,
+                        controller.signal,
+                        effectiveOptions
+                    )
+                    if (prepResult.aborted || runToken !== uploadRunToken) {
+                        return
+                    }
+                    if (prepResult.transport === 'presigned') {
+                        quotationUploadId = prepResult.uploadId
+                        isPresignedSaveAttempt = true
+                    } else {
+                        multipartQuotationPdf = quotationPdf
+                    }
+                }
+
+                let directPurchaseTermsPayload = null
+                let referenceSourceDecision = { includeKey: false, value: undefined }
+
+                if (isDirect) {
+                    referenceSourceDecision = resolveReferenceSourcePayload({
+                        isEditMode: isEditMode.value,
+                        mode: refMode,
+                        poId: form.value.reference_po_id,
+                        note: form.value.reference_note,
+                        removeQuotationFile: form.value.reference_remove_quotation_file,
+                        hasLocalFile: Boolean(quotationPdf),
+                        quotationUploadId,
+                        initialSnapshot: initialReferenceSnapshot.value,
+                        companyId: form.value.company_id,
+                        supplierId: form.value.direct_supplier_id,
+                    })
+
+                    const clearedPreviousStructuredSource = (
+                        refMode === REFERENCE_SOURCE_TYPES.NONE
+                        && Boolean(initialReferenceSnapshot.value?.mode)
+                    )
+                    const referenceText = refMode === REFERENCE_SOURCE_TYPES.NONE
+                        ? (clearedPreviousStructuredSource ? '' : (form.value.direct_purchase_terms?.reference || ''))
+                        : ''
+
+                    directPurchaseTermsPayload = {
+                        payment_terms: form.value.direct_purchase_terms?.payment_terms || '',
+                        delivery_address: form.value.direct_purchase_terms?.delivery_address || '',
+                        reference: referenceText,
+                    }
+                }
+
+                payload = {
+                    procurement_route: form.value.procurement_route,
+                    direct_supplier_id: isDirect ? form.value.direct_supplier_id : null,
+                    direct_purchase_terms: directPurchaseTermsPayload,
+                    ...(isDirect && referenceSourceDecision.includeKey ? { reference_source: referenceSourceDecision.value } : {}),
+                    company_id: form.value.company_id,
+                    division_id: form.value.division_id,
+                    requester_id: form.value.requester_id || authStore.user?.id,
+                    request_date: form.value.request_date,
+                    required_date: form.value.required_date,
+                    purpose: form.value.purpose.trim(),
+                    notes: form.value.notes ? form.value.notes.trim() : null,
+                    currency: form.value.currency || 'IDR',
+                    exchange_rate: Number(form.value.exchange_rate) || 1,
+                    action: isSubmitAction ? 'submit' : 'draft',
+                    submit_immediately: isSubmitAction,
+                    is_submitted: isSubmitAction,
+                    approval_configuration_id: form.value.approval_configuration_id || null,
+                    items: form.value.items.map(row => ({
+                        item_id: row.entry_mode === 'catalog' ? row.item_id : null,
+                        item_name: row.entry_mode === 'custom' ? (row.item_name ? row.item_name.trim() : null) : null,
+                        detail_name: row.detail_name ? row.detail_name.trim() : null,
+                        unit_id: row.unit_id,
+                        quantity: Number(row.quantity),
+                        estimated_price: Number(row.estimated_price) || 0,
+                        accounting_category_id: row.accounting_category_id || null,
+                        accounting_subcategory_id: row.accounting_subcategory_id || null,
+                        accounting_account_id: row.accounting_account_id || null,
+                        reference_url: row.reference_url ? row.reference_url.trim() : null,
+                        notes: row.notes ? row.notes.trim() : null
+                    }))
+                }
+
+                if (isPresignedSaveAttempt) {
+                    pdfUploadStage.value = PRESIGNED_UPLOAD_STAGES.SAVING
+                    pendingSaveSnapshot.value = {
+                        contextKey: startContextKey,
+                        isEditMode: targetIsEditMode,
+                        prId: targetPrId,
+                        actionType,
+                        payload,
+                        uploadId: quotationUploadId,
+                        outcomeUncertain: false,
+                    }
+                }
             }
+
+            // Release pre-save abort controller before sending the actual PR save request
+            if (uploadAbortController === controller) {
+                uploadAbortController = null
+            }
+
+            if (isFormUnmounted || runToken !== uploadRunToken || currentPresignedContextKey.value !== startContextKey) {
+                return
+            }
+
+            if (!isPresignedSaveAttempt) {
+                showLoading(
+                    isSubmitAction
+                        ? (isRevision ? 'Menyimpan & mengajukan ulang PR...' : (targetIsEditMode ? 'Menyimpan & mengajukan PR...' : 'Mengirimkan pengajuan PR...'))
+                        : (isRevision ? 'Menyimpan perbaikan PR...' : (targetIsEditMode ? 'Menyimpan perubahan draft PR...' : 'Menyimpan draft PR...'))
+                )
+            }
+
+            saveStageEntered = true
+            saveRequestInFlight = true
+            let response
+            try {
+                if (targetIsEditMode) {
+                    response = await updatePurchaseRequisition(targetPrId, payload, {
+                        quotationPdf: multipartQuotationPdf,
+                        skipGlobalLoader: isPresignedSaveAttempt,
+                    })
+                } else {
+                    response = await createPurchaseRequisition(payload, {
+                        quotationPdf: multipartQuotationPdf,
+                        skipGlobalLoader: isPresignedSaveAttempt,
+                    })
+                }
+            } finally {
+                saveRequestInFlight = false
+            }
+
+            // Guard against stale save completion after form unmount, route navigation, or context switch:
+            // server may have completed the save, but do NOT overwrite UI or hijack navigation.
+            if (
+                isFormUnmounted
+                || runToken !== uploadRunToken
+                || currentPresignedContextKey.value !== startContextKey
+                || route.fullPath !== startRouteFullPath
+            ) {
+                return
+            }
+
+            pendingSaveSnapshot.value = null
+            activeUploadSession = null
+            lockedPresignedFile = null
+            lockedPresignedContextKey = ''
+            retryAfterUntilMs = 0
+            pdfUploadStage.value = PRESIGNED_UPLOAD_STAGES.IDLE
+            pdfUploadError.value = ''
+            pdfRetryState.value = null
+
             const prData = response.data || {}
+            if (prData && typeof prData === 'object' && Object.keys(prData).length > 0) {
+                hydrateReferenceSourceFromPr(prData)
+            }
             const prNumber = prData.pr_number || existingPrNumber.value || ''
-            const prId = prData.id || editPrId.value
+            const prId = prData.id || targetPrId
 
             if (isSubmitAction) {
                 showSuccess(
                     'Berhasil!',
                     isRevision
                         ? `Purchase Requisition ${prNumber} berhasil diperbaiki dan diajukan kembali ke alur persetujuan.`
-                        : (isEditMode.value
+                        : (targetIsEditMode
                             ? `Purchase Requisition ${prNumber} berhasil diperbarui dan diajukan ke persetujuan.`
                             : `Purchase Requisition ${prNumber} berhasil dibuat dan diajukan ke persetujuan.`)
                 )
@@ -986,7 +1673,7 @@ export function usePurchaseRequisitionForm() {
                 showToast.success('Draft PR Tersimpan', {
                     description: isRevision
                         ? `Perbaikan PR ${prNumber} berhasil disimpan.`
-                        : (isEditMode.value
+                        : (targetIsEditMode
                             ? `Perubahan draft PR ${prNumber} berhasil disimpan.`
                             : `Draft PR ${prNumber} berhasil disimpan.`),
                     action: prId ? {
@@ -998,24 +1685,292 @@ export function usePurchaseRequisitionForm() {
 
             router.push({ name: 'user.purchasing.requisitions' })
         } catch (err) {
-            console.error(`Failed to ${isEditMode.value ? 'update' : 'create'} purchase requisition:`, err)
-            if (err?.response?.status === 422 && err?.response?.data?.errors) {
+            if (isFormUnmounted || runToken !== uploadRunToken || isCanceledError(err)) {
+                return
+            }
+
+            const status = err?.response?.status ?? err?.status ?? 0
+            const errorCode = err?.response?.data?.code || err?.code || ''
+            const rawMessage = err?.response?.data?.message || err?.message || ''
+            const safeMessage = sanitizeSensitiveErrorMessage(
+                rawMessage,
+                'Terjadi kesalahan sistem saat menyimpan Purchase Requisition.'
+            )
+            console.error(`Failed to ${isEditMode.value ? 'update' : 'create'} purchase requisition:`, errorCode || status || 'network_error')
+
+            const isUncertainSaveOutcome = (
+                saveStageEntered
+                && isPresignedSaveAttempt
+                && Boolean(pendingSaveSnapshot.value)
+                && (!err?.response || status === 500 || status === 502 || status === 503 || status === 504)
+            )
+
+            if (isUncertainSaveOutcome) {
+                pendingSaveSnapshot.value = {
+                    ...pendingSaveSnapshot.value,
+                    outcomeUncertain: true,
+                }
+                const msg = status === 503
+                    ? 'Layanan penyimpanan atau server sementara tidak tersedia saat menyimpan PR. Hasil penyimpanan belum pasti; klik "Coba simpan lagi" untuk mengirim ulang data yang sama, atau periksa daftar PR terlebih dahulu.'
+                    : 'Koneksi atau respons server terputus saat menyimpan PR. Hasil penyimpanan belum pasti; klik "Coba simpan lagi" untuk mengirim ulang data yang sama, atau periksa daftar PR terlebih dahulu.'
+                pdfUploadError.value = msg
+                pdfRetryState.value = {
+                    kind: 'save',
+                    label: 'Coba simpan lagi',
+                    message: msg,
+                    retryAfterUntil: 0,
+                    showPrListLink: true,
+                }
+                await showError('Hasil Penyimpanan Belum Pasti', msg)
+                return
+            }
+
+            if (status === 410) {
+                const wasUncertain = Boolean(saveStageEntered && isPresignedSaveAttempt && (usePendingSnapshot || pendingSaveSnapshot.value?.outcomeUncertain))
+                pendingSaveSnapshot.value = null
+                activeUploadSession = null
+                if (wasUncertain) {
+                    const msg = 'Sesi unggah PDF telah kedaluwarsa saat memulihkan penyimpanan PR. Periksa daftar atau detail PR sebelum membuat pengajuan baru.'
+                    pdfUploadError.value = msg
+                    pdfRetryState.value = {
+                        kind: 'ambiguous',
+                        label: '',
+                        message: msg,
+                        retryAfterUntil: 0,
+                        showPrListLink: true,
+                    }
+                    await showError('Sesi Unggah Kedaluwarsa', msg)
+                } else {
+                    const msg = 'Sesi unggah PDF telah kedaluwarsa sebelum PR disimpan. Klik "Mulai sesi unggah baru" untuk mengunggah ulang PDF yang masih dipilih.'
+                    pdfUploadError.value = msg
+                    pdfRetryState.value = {
+                        kind: 'upload',
+                        label: 'Mulai sesi unggah baru',
+                        message: msg,
+                        retryAfterUntil: 0,
+                        showPrListLink: false,
+                    }
+                    markStepTouched(1)
+                    currentStep.value = 1
+                    await showError('Sesi Unggah Kedaluwarsa', msg)
+                    focusFirstInvalidField(260)
+                }
+                return
+            }
+
+            if (status === 413) {
+                pendingSaveSnapshot.value = null
+                errors.value = {
+                    ...errors.value,
+                    quotation_pdf: 'Ukuran file PDF penawaran melebihi batas yang diizinkan server (maksimal 10 MB).',
+                }
+                markStepTouched(1)
+                currentStep.value = 1
+                await showError(
+                    'Ukuran File Terlalu Besar',
+                    sanitizeSensitiveErrorMessage(err?.response?.data?.message, 'Ukuran file PDF penawaran melebihi batas yang diizinkan server (maksimal 10 MB).')
+                )
+                focusFirstInvalidField(260)
+            } else if (status === 422 && err?.response?.data?.errors) {
+                pendingSaveSnapshot.value = null
                 const apiErrors = err.response.data.errors
                 const mapped = {}
                 for (const key in apiErrors) {
-                    mapped[key] = Array.isArray(apiErrors[key]) ? apiErrors[key][0] : apiErrors[key]
+                    const firstMsg = Array.isArray(apiErrors[key]) ? apiErrors[key][0] : apiErrors[key]
+                    mapped[key] = sanitizeSensitiveErrorMessage(firstMsg, 'Data tidak valid.')
+                }
+                if (mapped.supplier_id && !mapped.direct_supplier_id) {
+                    mapped.direct_supplier_id = mapped.supplier_id
+                }
+                if (mapped['reference_source.quotation_upload_id'] || mapped.quotation_upload_id || mapped.filename || mapped.size || mapped.sha256) {
+                    mapped.quotation_pdf = mapped.quotation_pdf
+                        || mapped['reference_source.quotation_upload_id']
+                        || mapped.quotation_upload_id
+                        || mapped.filename
+                        || mapped.size
+                        || mapped.sha256
                 }
                 errors.value = mapped
-                showError('Validasi Gagal', err.response?.data?.message || 'Mohon periksa data yang dimasukkan.')
-            } else {
-                showError(
-                    'Gagal Menyimpan!', 
-                    err?.response?.data?.message || 'Terjadi kesalahan sistem saat menyimpan Purchase Requisition.',
-                    err
+                const errorKeys = Object.keys(mapped)
+                const hasStep1Error = errorKeys.some(k =>
+                    ['procurement_route', 'direct_supplier_id', 'supplier_id', 'purpose', 'required_date', 'company_id', 'division_id', 'approval_configuration_id'].includes(k)
+                    || k.startsWith('direct_purchase_terms')
+                    || isReferenceSourceErrorKey(k)
                 )
+                const hasStep2Error = errorKeys.some(k => k === 'items' || k.startsWith('items.'))
+                if (hasStep1Error) {
+                    markStepTouched(1)
+                    currentStep.value = 1
+                } else if (hasStep2Error) {
+                    markStepTouched(2)
+                    currentStep.value = 2
+                }
+                await showError('Validasi Gagal', sanitizeSensitiveErrorMessage(err.response?.data?.message, 'Mohon periksa data yang dimasukkan.'))
+                if (hasStep1Error || hasStep2Error) {
+                    focusFirstInvalidField(260)
+                }
+            } else if (status === 422) {
+                pendingSaveSnapshot.value = null
+                await showError('Validasi Gagal', sanitizeSensitiveErrorMessage(err.response?.data?.message, 'Mohon periksa data yang dimasukkan.'))
+            } else if (status === 401) {
+                pendingSaveSnapshot.value = null
+                pdfUploadError.value = 'Sesi Anda telah berakhir. Muat ulang halaman untuk masuk kembali.'
+                await showError('Sesi Berakhir', pdfUploadError.value)
+            } else if (status === 403) {
+                pendingSaveSnapshot.value = null
+                pdfUploadError.value = sanitizeSensitiveErrorMessage(rawMessage, 'Anda tidak memiliki izin untuk mengunggah lampiran atau menyimpan PR ini.')
+                await showError('Akses Ditolak', pdfUploadError.value)
+            } else if (status === 409 && errorCode === 'presigned_upload_disabled') {
+                // Upload service rejected presigned initiation before save — NOT a PR save conflict.
+                // Keep PDF & presigned transport lock so subsequent retries do not silently send multipart.
+                const msg = sanitizeSensitiveErrorMessage(
+                    rawMessage,
+                    'Layanan unggah PDF langsung ke storage sedang tidak aktif. File PDF Anda tetap tersimpan di form; coba unggah lagi setelah layanan aktif atau ganti/hapus PDF untuk memilih ulang.'
+                )
+                pdfUploadError.value = msg
+                pdfRetryState.value = {
+                    kind: 'upload',
+                    label: 'Coba unggah lagi',
+                    message: msg,
+                    retryAfterUntil: 0,
+                    showPrListLink: false,
+                }
+                markStepTouched(1)
+                currentStep.value = 1
+                await showError('Layanan Unggah PDF Tidak Aktif', msg)
+                focusFirstInvalidField(260)
+            } else if (status === 409 && errorCode === 'upload_object_not_found') {
+                const msg = sanitizeSensitiveErrorMessage(rawMessage, 'Berkas PDF belum ditemukan di penyimpanan. Anda dapat mencoba verifikasi lagi.')
+                pdfUploadError.value = msg
+                pdfRetryState.value = {
+                    kind: 'verify',
+                    label: 'Coba verifikasi lagi',
+                    message: msg,
+                    retryAfterUntil: 0,
+                    showPrListLink: false,
+                }
+                markStepTouched(1)
+                currentStep.value = 1
+                await showError('Berkas Belum Terverifikasi', msg)
+                focusFirstInvalidField(260)
+            } else if (status === 409 || (status === 404 && isPresignedSaveAttempt)) {
+                pendingSaveSnapshot.value = null
+                activeUploadSession = null
+                const msg = `${safeMessage} Periksa daftar atau detail PR sebelum membuat permintaan baru.`
+                pdfUploadError.value = msg
+                pdfRetryState.value = {
+                    kind: 'ambiguous',
+                    label: '',
+                    message: msg,
+                    retryAfterUntil: 0,
+                    showPrListLink: true,
+                }
+                await showError('Konflik Penyimpanan PR', msg)
+            } else if (status === 429) {
+                const retryAfterSec = parseRetryAfterSeconds(err?.response?.headers)
+                const cooldownUntil = retryAfterSec > 0 ? Date.now() + retryAfterSec * 1000 : 0
+                retryAfterUntilMs = cooldownUntil
+                const waitNote = retryAfterSec > 0 ? ` Coba lagi setelah ${retryAfterSec} detik.` : ' Silakan tunggu sebentar lalu coba lagi.'
+                const msg = `${sanitizeSensitiveErrorMessage(rawMessage, 'Terlalu banyak permintaan unggah PDF.')}${waitNote}`
+                pdfUploadError.value = msg
+                const retryKind = (saveStageEntered && pendingSaveSnapshot.value)
+                    ? 'save'
+                    : (activeUploadSession?.uploadId ? 'verify' : 'upload')
+                const retryLabel = retryKind === 'save'
+                    ? 'Coba simpan lagi'
+                    : (retryKind === 'verify' ? 'Coba verifikasi lagi' : 'Coba unggah lagi')
+                pdfRetryState.value = {
+                    kind: retryKind,
+                    label: retryLabel,
+                    message: msg,
+                    retryAfterUntil: cooldownUntil,
+                    showPrListLink: retryKind === 'save',
+                }
+                await showError('Batas Permintaan Tercapai', msg)
+            } else if (status === 503 && errorCode === 'storage_misconfigured') {
+                pendingSaveSnapshot.value = null
+                const msg = sanitizeSensitiveErrorMessage(rawMessage, 'Layanan penyimpanan berkas belum siap dikonfigurasi. Hubungi administrator.')
+                pdfUploadError.value = msg
+                markStepTouched(1)
+                currentStep.value = 1
+                await showError('Storage Belum Siap', msg)
+            } else if (status === 503 && errorCode === 'storage_unavailable') {
+                const msg = sanitizeSensitiveErrorMessage(rawMessage, 'Layanan penyimpanan sedang tidak tersedia. Sesi unggahan dipertahankan, silakan coba lagi.')
+                pdfUploadError.value = msg
+                pdfRetryState.value = {
+                    kind: activeUploadSession?.uploadId ? 'verify' : 'upload',
+                    label: 'Coba lagi',
+                    message: msg,
+                    retryAfterUntil: 0,
+                    showPrListLink: false,
+                }
+                markStepTouched(1)
+                currentStep.value = 1
+                await showError('Storage Tidak Tersedia', msg)
+            } else if (errorCode === 'web_crypto_unavailable' || errorCode === 'invalid_storage_origin' || err?.isStorageError) {
+                pdfUploadError.value = safeMessage
+                if (err?.isStorageError && activeUploadSession?.uploadId) {
+                    pdfRetryState.value = {
+                        kind: 'verify',
+                        label: 'Coba lagi',
+                        message: safeMessage,
+                        retryAfterUntil: 0,
+                        showPrListLink: false,
+                    }
+                }
+                markStepTouched(1)
+                currentStep.value = 1
+                await showError('Gagal Mengunggah PDF', safeMessage)
+                focusFirstInvalidField(260)
+            } else {
+                if (saveStageEntered && isPresignedSaveAttempt) {
+                    pendingSaveSnapshot.value = null
+                }
+                pdfUploadError.value = safeMessage
+                showError('Gagal Menyimpan!', safeMessage)
             }
         } finally {
-            isSubmitting.value = false
+            if (uploadAbortController === controller) {
+                uploadAbortController = null
+            }
+            if (activeSubmitToken === runToken) {
+                activeSubmitToken = 0
+                pdfUploadStage.value = PRESIGNED_UPLOAD_STAGES.IDLE
+                isSubmitting.value = false
+            }
+        }
+    }
+
+    const retryPdfOperation = async () => {
+        const retry = pdfRetryState.value
+        if (!retry || isSubmitting.value) return
+        const activeCooldownUntil = Math.max(retryAfterUntilMs, retry.retryAfterUntil || 0)
+        if (activeCooldownUntil > Date.now()) {
+            const remaining = Math.ceil((activeCooldownUntil - Date.now()) / 1000)
+            pdfUploadError.value = `Terlalu banyak permintaan. Mohon tunggu ${remaining} detik sebelum mencoba lagi.`
+            return
+        }
+        retryAfterUntilMs = 0
+        if (retry.kind === 'save' && pendingSaveSnapshot.value) {
+            await handleSubmit(pendingSaveSnapshot.value.actionType, {
+                usePendingSnapshot: true,
+                skipConfirm: true,
+            })
+            return
+        }
+        if (retry.kind === 'verify') {
+            await handleSubmit(lastAttemptedActionType, {
+                verifyExistingFirst: true,
+                allowReuploadAfterVerifyMiss: true,
+                skipConfirm: true,
+            })
+            return
+        }
+        if (retry.kind === 'upload') {
+            await handleSubmit(lastAttemptedActionType, {
+                verifyExistingFirst: false,
+                skipConfirm: true,
+            })
         }
     }
 
@@ -1037,6 +1992,12 @@ export function usePurchaseRequisitionForm() {
         showWorkflowPreview,
         isLoadingMeta,
         isSubmitting,
+        isConfirmingSubmit,
+        pdfUploadStage,
+        pdfUploadStageMessage,
+        pdfUploadError,
+        pdfRetryState,
+        isSaveRecoveryLocked,
         companies,
         divisions,
         availableConfigs,
@@ -1102,5 +2063,6 @@ export function usePurchaseRequisitionForm() {
         prevStep,
         validateForm,
         handleSubmit,
+        retryPdfOperation,
     }
 }

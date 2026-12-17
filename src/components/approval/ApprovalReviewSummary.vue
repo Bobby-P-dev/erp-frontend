@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import { Building2, Calendar, ChevronDown, Clock, ShieldAlert, Truck, User } from '@lucide/vue'
 import { formatCurrency } from '../../utils/stringUtils.js'
+import ReferenceSourceDisplay from '../purchasing/ReferenceSourceDisplay.vue'
 
 const props = defineProps({
     document: { type: Object, required: true },
@@ -122,8 +123,15 @@ const isOverdue = computed(() =>
 
             <dl class="mt-3 grid grid-cols-1 gap-3 border-t border-blue-200/60 pt-3 text-sm sm:grid-cols-3">
                 <div class="min-w-0">
-                    <dt class="summary-label">Referensi harga</dt>
-                    <dd class="summary-value">{{ document.direct_purchase_terms?.reference || '—' }}</dd>
+                    <dt class="summary-label">Sumber referensi</dt>
+                    <dd class="mt-0.5">
+                        <ReferenceSourceDisplay
+                            :reference-source="document.reference_source || null"
+                            :legacy-reference="document.direct_purchase_terms?.reference || ''"
+                            :pr-id="document.approvable_id || document.document_id || document.id || null"
+                            compact
+                        />
+                    </dd>
                 </div>
                 <div class="min-w-0">
                     <dt class="summary-label">Pembayaran</dt>

@@ -1,10 +1,16 @@
 <script setup>
+import { computed } from 'vue'
 import { formatCurrency } from '@/composables/useFormatter.js'
+import ReferenceSourceDisplay from '@/components/purchasing/ReferenceSourceDisplay.vue'
 
-defineProps({
+const props = defineProps({
     form: {
         type: Object,
         required: true,
+    },
+    prId: {
+        type: [Number, String],
+        default: null,
     },
     itemsCatalog: {
         type: Array,
@@ -45,6 +51,23 @@ defineProps({
 })
 
 defineEmits(['go-to-step'])
+
+const reviewReferenceSource = computed(() => {
+    const mode = props.form?.reference_source_mode || ''
+    if (!mode) return null
+    return {
+        type: mode,
+        note: props.form?.reference_note || null,
+        purchase_order: props.form?.reference_po_id
+            ? {
+                id: props.form.reference_po_id,
+                number: props.form.reference_po_number || '',
+                can_open: Boolean(props.form.reference_po_can_open),
+            }
+            : null,
+        quotation_file: props.form?.reference_quotation_file || null,
+    }
+})
 </script>
 
 <template>
@@ -79,9 +102,17 @@ defineEmits(['go-to-step'])
                         </dd>
                     </div>
                     <template v-if="form.procurement_route === 'direct_supplier'">
-                        <div class="flex justify-between gap-3 py-2 border-b border-slate-100">
-                            <dt class="text-slate-500">Referensi Harga / PO</dt>
-                            <dd class="font-semibold text-slate-900 text-right">{{ form.direct_purchase_terms?.reference || '-' }}</dd>
+                        <div class="flex flex-col gap-1.5 py-2 border-b border-slate-100 sm:col-span-2 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+                            <dt class="text-slate-500 shrink-0">Sumber Referensi</dt>
+                            <dd class="min-w-0 sm:text-right">
+                                <ReferenceSourceDisplay
+                                    :reference-source="reviewReferenceSource"
+                                    :legacy-reference="form.direct_purchase_terms?.reference || ''"
+                                    :pr-id="prId"
+                                    :local-file="form.reference_local_file"
+                                    :remove-quotation-file="Boolean(form.reference_remove_quotation_file)"
+                                />
+                            </dd>
                         </div>
                         <div class="flex justify-between gap-3 py-2 border-b border-slate-100">
                             <dt class="text-slate-500">Ketentuan Pembayaran</dt>

@@ -12,13 +12,18 @@ const props = defineProps({
     rows: { type: Array, default: () => [] },
     selectedIds: { type: Array, default: () => [] },
     multiple: Boolean,
+    disabled: Boolean,
     loading: Boolean,
     invalid: Boolean,
     error: { type: String, default: '' },
+    showRetry: { type: Boolean, default: true },
     emptyText: { type: String, default: 'Tidak ada hasil. Coba kata pencarian lain.' },
     page: { type: Number, default: 1 },
     lastPage: { type: Number, default: 1 },
     pageLabel: { type: String, default: 'Halaman hasil pencarian' },
+    align: { type: String, default: 'start' },
+    contentClass: { type: String, default: '' },
+    triggerClass: { type: String, default: '' },
 })
 const open = defineModel('open', { default: false })
 const query = defineModel('query', { default: '' })
@@ -54,28 +59,30 @@ function changePage(page) {
 
 <template>
     <PopoverRoot v-model:open="open">
-        <PopoverTrigger :id="id" type="button" role="combobox" aria-haspopup="dialog" :aria-label="triggerLabel" :aria-invalid="invalid || undefined"
-            class="flex min-h-12 w-full min-w-0 items-center gap-3 rounded-xl border bg-white px-3.5 py-3 text-left text-sm shadow-sm transition-colors hover:border-blue-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
-            :class="invalid ? 'border-rose-400' : open ? 'border-blue-500 ring-2 ring-blue-100' : 'border-slate-200'">
+        <PopoverTrigger :id="id" type="button" role="combobox" aria-haspopup="dialog" :aria-label="triggerLabel" :aria-invalid="invalid || undefined" :disabled="disabled"
+            class="flex min-h-12 w-full min-w-0 items-center gap-3 rounded-xl border bg-white px-3.5 py-3 text-left shadow-sm transition-colors hover:border-blue-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
+            :class="[invalid ? 'border-rose-400' : open ? 'border-blue-500 ring-2 ring-blue-100' : 'border-slate-200', triggerClass || 'text-sm']">
             <span class="flex size-7 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-700"><slot name="icon"><Search class="size-4" /></slot></span>
             <span class="min-w-0 flex-1 truncate" :class="valueLabel ? 'font-medium text-slate-900' : 'text-slate-500'">{{ valueLabel || triggerLabel }}</span>
             <ChevronDown class="size-4 shrink-0 text-slate-400 transition-transform motion-reduce:transition-none" :class="{ 'rotate-180 text-blue-600': open }" />
         </PopoverTrigger>
         <PopoverPortal>
-            <PopoverContent align="start" :side-offset="8" :collision-padding="16" :aria-label="searchLabel" @open-auto-focus="focusSearch"
+            <PopoverContent :align="align" :side-offset="8" :collision-padding="16" :aria-label="searchLabel" @open-auto-focus="focusSearch"
                 class="z-[150] w-[var(--reka-popover-trigger-width)] min-w-0 max-w-[calc(100vw-2rem)] max-h-[var(--reka-popover-content-available-height)] overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-xl outline-none"
+                :class="contentClass"
                 @keydown.down="move($event, 1)" @keydown.up="move($event, -1)">
                 <div class="space-y-3 border-b border-slate-100 p-3">
                     <slot name="filters" />
                     <div class="relative">
                         <Search class="pointer-events-none absolute left-3 top-3.5 size-4 text-slate-400" />
                         <input ref="searchInput" v-model="query" :aria-label="searchLabel" :placeholder="placeholder" maxlength="100" autocomplete="off" type="search"
-                            class="min-h-11 w-full rounded-lg border border-slate-200 bg-slate-50 py-2.5 pl-9 pr-9 text-base text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 sm:text-sm" />
+                            class="min-h-11 w-full rounded-lg border border-slate-200 bg-slate-50 py-2.5 pl-9 pr-9 text-base text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 sm:text-sm"
+                            @keydown.enter.prevent />
                         <button v-if="query" type="button" :aria-label="`Hapus pencarian ${searchLabel.toLowerCase()}`" class="absolute right-1 top-1 rounded-md p-2 text-slate-500 hover:bg-slate-200 focus-visible:outline-2 focus-visible:outline-blue-600" @click="query = ''; searchInput?.focus()"><X class="size-4" /></button>
                     </div>
                 </div>
                 <div v-if="loading" role="status" class="flex items-center justify-center gap-2 px-4 py-8 text-sm text-slate-500"><LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" />Mencari…</div>
-                <div v-else-if="error" role="alert" class="m-3 rounded-xl bg-amber-50 p-4 text-sm text-amber-900"><p>{{ error }}</p><button type="button" class="mt-3 min-h-10 rounded-lg border border-amber-300 bg-white px-3 py-2 font-medium focus-visible:outline-2 focus-visible:outline-amber-700" @click="$emit('retry')">Coba lagi</button></div>
+                <div v-else-if="error" role="alert" class="m-3 rounded-xl bg-amber-50 p-4 text-sm text-amber-900"><p>{{ error }}</p><button v-if="showRetry" type="button" class="mt-3 min-h-10 rounded-lg border border-amber-300 bg-white px-3 py-2 font-medium focus-visible:outline-2 focus-visible:outline-amber-700" @click="$emit('retry')">Coba lagi</button></div>
                 <div v-else-if="!rows.length" role="status" class="space-y-3 p-5 text-sm leading-relaxed text-slate-500"><p>{{ emptyText }}</p><slot name="empty" /></div>
                 <ul v-if="hasResults" ref="options" class="max-h-64 space-y-1 overflow-y-auto p-2" :aria-label="`Hasil ${searchLabel.toLowerCase()}`">
                     <li v-for="row in rows" :key="row.id">
