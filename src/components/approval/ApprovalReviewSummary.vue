@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { Building2, Calendar, ChevronDown, Clock, ShieldAlert, Truck, User } from '@lucide/vue'
 import { formatCurrency } from '../../utils/stringUtils.js'
 import ReferenceSourceDisplay from '../purchasing/ReferenceSourceDisplay.vue'
+import SubmissionHistoryPanel from '../purchasing/SubmissionHistoryPanel.vue'
 
 const props = defineProps({
     document: { type: Object, required: true },
@@ -139,10 +140,19 @@ const isOverdue = computed(() =>
                 </div>
                 <div class="min-w-0">
                     <dt class="summary-label">Alamat pengiriman</dt>
-                    <dd class="summary-value whitespace-pre-line">{{ document.direct_purchase_terms?.delivery_address || '—' }}</dd>
+                    <dd class="summary-value whitespace-pre-line break-words select-text">{{ document.direct_purchase_terms?.delivery_address || 'Belum dicantumkan' }}</dd>
                 </div>
             </dl>
         </article>
+
+        <SubmissionHistoryPanel
+            v-if="Array.isArray(document.submission_history) && document.submission_history.length > 0"
+            class="mt-3.5"
+            :submission-round="document.submission_round ?? null"
+            :submission-history="document.submission_history"
+            :pr-id="document.approvable_id || document.document_id || document.id || null"
+            :currency="currency"
+        />
 
         <!-- Detail Pemohon & Catatan (Collapsible Pill) -->
         <details v-if="hasExtraDetails" class="summary-details mt-3.5">

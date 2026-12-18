@@ -466,7 +466,7 @@ export const generatePurchaseRequisitionPdf = async (pr, options = {}) => {
                                                     { text: 'Referensi Harga', style: 'metaLabel' },
                                                     { text: `:  ${pr.direct_purchase_terms?.reference || '-'}`, style: 'metaValue' },
                                                     { text: 'Pengiriman', style: 'metaLabel' },
-                                                    { text: `:  ${pr.direct_purchase_terms?.delivery_address || '-'}`, style: 'metaValue' },
+                                                    { text: `:  ${pr.direct_purchase_terms?.delivery_address || 'Belum dicantumkan'}`, style: 'metaValue' },
                                                 ],
                                             ],
                                         },

@@ -71,8 +71,8 @@ defineProps({
                     <MapPin class="w-4 h-4 text-[#014BAA]" />
                     <span>Alamat Pengiriman Target</span>
                 </div>
-                <div class="font-bold text-slate-900">
-                    {{ portalData.rfq.delivery_address || 'Pabrik Bekasi (FOB Destination)' }}
+                <div class="font-bold text-slate-900 whitespace-pre-line break-words select-text">
+                    {{ portalData.rfq.delivery_address || 'Belum dicantumkan' }}
                 </div>
                 <div class="text-slate-500 text-[11px]">
                     Syarat Pembayaran: {{ portalData.rfq.payment_terms_requested || 'Net 30 Days' }}

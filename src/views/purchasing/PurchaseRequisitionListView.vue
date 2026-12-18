@@ -155,7 +155,9 @@ const handleSubmitPR = async (pr) => {
         } catch (error) {
             const parsed = extractFirstReferenceSubmitError(error)
             const canEdit = pr.can_be_edited ?? ['draft', 'revision_requested'].includes(pr.status)
-            if (parsed.isReferenceError && canEdit) {
+            if (parsed.isDeliveryAddressError) {
+                showError('Alamat Pengiriman Belum Diisi', parsed.message, error)
+            } else if (parsed.isReferenceError && canEdit) {
                 closeSwal()
                 const goToEdit = await showConfirm(
                     'Sumber Referensi Belum Lengkap',

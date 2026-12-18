@@ -8,10 +8,14 @@ import ApprovalStepper from '../approval/ApprovalStepper.vue'
 import { getApprovalConfigurations } from '../../services/approval/approvalConfigServices.js'
 import { submitPurchaseRequisition } from '../../services/purchaseRequisitionServices.js'
 import { extractFirstReferenceSubmitError } from '../../utils/purchaseRequisitionReference.js'
+import { getActivePinia } from 'pinia'
+import { useAuthStore } from '../../stores/auth.js'
+import { canManageCompanyMaster } from '../../utils/companyAddress.js'
 
 const props = defineProps({ modelValue: Boolean, item: { type: Object, default: null } })
 const emit = defineEmits(['update:modelValue', 'submitted'])
 const router = useRouter()
+const authStore = getActivePinia() ? useAuthStore() : null
 
 const triggerId = useId()
 const listboxId = useId()
@@ -25,6 +29,8 @@ const loading = ref(false)
 const submitting = ref(false)
 const error = ref('')
 const needsReferenceEdit = ref(false)
+const needsCompanyAddressFix = ref(false)
+const canOpenCompanyMaster = computed(() => canManageCompanyMaster(authStore))
 let loadVersion = 0
 
 const selected = computed(() =>
@@ -147,6 +153,7 @@ const submit = async () => {
     submitting.value = true
     error.value = ''
     needsReferenceEdit.value = false
+    needsCompanyAddressFix.value = false
     try {
         await submitPurchaseRequisition(props.item.id, { approval_configuration_id: selected.value.id })
         emit('submitted', props.item)
@@ -156,9 +163,15 @@ const submit = async () => {
         error.value = parsed.message || 'PR belum berhasil diajukan. Periksa workflow lalu coba lagi.'
         const canEdit = props.item?.can_be_edited ?? ['draft', 'revision_requested'].includes(props.item?.status)
         needsReferenceEdit.value = Boolean(parsed.isReferenceError && canEdit)
+        needsCompanyAddressFix.value = Boolean(parsed.isDeliveryAddressError)
     } finally {
         submitting.value = false
     }
+}
+
+const openCompanyMaster = () => {
+    emit('update:modelValue', false)
+    router.push({ name: 'admin.master.company' })
 }
 
 const openEditForm = () => {
@@ -343,14 +356,24 @@ const openEditForm = () => {
 
             <div v-if="error" role="alert" class="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 space-y-2.5">
                 <p>{{ error }}</p>
-                <button
-                    v-if="needsReferenceEdit"
-                    type="button"
-                    class="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-100 focus-visible:outline-2 focus-visible:outline-rose-600"
-                    @click="openEditForm"
-                >
-                    Lengkapi di Form Edit
-                </button>
+                <div class="flex flex-wrap gap-2">
+                    <button
+                        v-if="needsReferenceEdit"
+                        type="button"
+                        class="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-100 focus-visible:outline-2 focus-visible:outline-rose-600"
+                        @click="openEditForm"
+                    >
+                        Lengkapi di Form Edit
+                    </button>
+                    <button
+                        v-if="needsCompanyAddressFix && canOpenCompanyMaster"
+                        type="button"
+                        class="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-100 focus-visible:outline-2 focus-visible:outline-rose-600"
+                        @click="openCompanyMaster"
+                    >
+                        Buka Master Company
+                    </button>
+                </div>
             </div>
 
             <button v-if="!loading && !configurations.length" type="button"

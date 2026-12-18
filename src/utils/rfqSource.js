@@ -43,7 +43,6 @@ export function buildRfqDraftPayload(form, items, suppliers, additionalPlanIds =
         title: form.title.trim(),
         issue_date: form.issue_date,
         deadline_date: form.deadline_date,
-        delivery_address: form.delivery_address || null,
         payment_terms_requested: form.payment_terms_requested || null,
         notes: form.notes || null,
         items: items.map(item => ({

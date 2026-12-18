@@ -1,7 +1,8 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, unref } from 'vue'
 import { formatCurrency } from '@/composables/useFormatter.js'
 import ReferenceSourceDisplay from '@/components/purchasing/ReferenceSourceDisplay.vue'
+import CompanyDeliveryAddressPreview from '@/components/purchasing/CompanyDeliveryAddressPreview.vue'
 
 const props = defineProps({
     form: {
@@ -48,9 +49,17 @@ const props = defineProps({
         type: Function,
         required: true,
     },
+    deliveryAddressPreview: {
+        type: Object,
+        default: null,
+    },
+    deliveryAddressServerError: {
+        type: String,
+        default: '',
+    },
 })
 
-defineEmits(['go-to-step'])
+defineEmits(['go-to-step', 'refresh-delivery-address'])
 
 const reviewReferenceSource = computed(() => {
     const mode = props.form?.reference_source_mode || ''
@@ -118,9 +127,17 @@ const reviewReferenceSource = computed(() => {
                             <dt class="text-slate-500">Ketentuan Pembayaran</dt>
                             <dd class="font-semibold text-slate-900 text-right">{{ form.direct_purchase_terms?.payment_terms || '-' }}</dd>
                         </div>
-                        <div v-if="form.direct_purchase_terms?.delivery_address" class="flex justify-between gap-3 py-2 border-b border-slate-100 sm:col-span-2">
-                            <dt class="text-slate-500">Alamat Pengiriman</dt>
-                            <dd class="font-semibold text-slate-900 text-right whitespace-pre-line">{{ form.direct_purchase_terms.delivery_address }}</dd>
+                        <div class="py-2 border-b border-slate-100 sm:col-span-2">
+                            <CompanyDeliveryAddressPreview
+                                container-id="pr-review-delivery-address-preview"
+                                compact
+                                :status="unref(deliveryAddressPreview?.status) || 'unselected'"
+                                :company-label="unref(deliveryAddressPreview?.companyDisplayLabel) || ''"
+                                :address="unref(deliveryAddressPreview?.address) ?? null"
+                                :error-message="unref(deliveryAddressPreview?.errorMessage) || ''"
+                                :server-error="deliveryAddressServerError"
+                                @refresh="$emit('refresh-delivery-address')"
+                            />
                         </div>
                     </template>
                     <div class="flex justify-between gap-3 py-2 border-b border-slate-100">

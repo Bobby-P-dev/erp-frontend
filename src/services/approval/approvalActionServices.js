@@ -45,35 +45,9 @@ export const getPendingApprovals = async (arg1 = {}, arg2, arg3) => {
 
 export const getApprovalHistory = async (arg1 = {}, arg2, arg3) => {
     const params = normalizeParams(arg1, arg2, arg3)
-    try {
-        const query = buildQuery(params)
-        const response = await api.get(`/api/v1/approvals/history${query}`)
-        return response.data
-    } catch (error) {
-        if (error?.response?.status === 404 || error?.response?.status === 401) {
-            let list = [...mockHistoryRequests]
-            if (params.search) {
-                const s = params.search.toLowerCase()
-                list = list.filter(item =>
-                    item.document_number.toLowerCase().includes(s) ||
-                    item.document_title.toLowerCase().includes(s)
-                )
-            }
-            return {
-                message: 'Approval history retrieved successfully (Mock Fallback)',
-                data: list,
-                meta: {
-                    current_page: 1,
-                    last_page: 1,
-                    from: 1,
-                    to: list.length,
-                    total: list.length,
-                    per_page: 15,
-                },
-            }
-        }
-        throw error
-    }
+    const query = buildQuery(params)
+    const response = await api.get(`/api/v1/approvals/history${query}`)
+    return response.data
 }
 
 export const getPendingApprovalCount = async (params = {}) => {
@@ -104,47 +78,13 @@ export const getPendingApprovalCount = async (params = {}) => {
  * 4. APPROVAL TRACKER (STEPPER & AUDIT TRAIL DATA)
  */
 export const getApprovalTracker = async (requestId) => {
-    try {
-        const response = await api.get(`/api/v1/approvals/requests/${requestId}/tracker`)
-        return response.data
-    } catch (error) {
-        if (error?.response?.status === 404 || error?.response?.status === 401) {
-            const found = mockPendingRequests.find(r => r.id === Number(requestId)) || mockPendingRequests[0]
-            return {
-                message: 'Approval tracker retrieved successfully (Mock Fallback)',
-                data: {
-                    request: found,
-                    levels: found?.levels || [],
-                    actions: found?.actions || [],
-                    can_current_user_approve: true,
-                    can_current_user_resubmit: false,
-                },
-            }
-        }
-        throw error
-    }
+    const response = await api.get(`/api/v1/approvals/requests/${requestId}/tracker`)
+    return response.data
 }
 
 export const getApprovalTrackerByDocument = async (documentType, documentId) => {
-    try {
-        const response = await api.get(`/api/v1/approvals/requests/by-document/${documentType}/${documentId}`)
-        return response.data
-    } catch (error) {
-        if (error?.response?.status === 404 || error?.response?.status === 401) {
-            const found = mockPendingRequests.find(r => r.approvable_id === Number(documentId)) || mockPendingRequests[0]
-            return {
-                message: 'Approval tracker by document retrieved (Mock Fallback)',
-                data: {
-                    request: found,
-                    levels: found?.levels || [],
-                    actions: found?.actions || [],
-                    can_current_user_approve: true,
-                    can_current_user_resubmit: false,
-                },
-            }
-        }
-        throw error
-    }
+    const response = await api.get(`/api/v1/approvals/requests/by-document/${documentType}/${documentId}`)
+    return response.data
 }
 
 export const getApprovalLifecycle = async (requestId) => {
@@ -172,36 +112,8 @@ export const processApprovalDecision = async (requestId, { decision, notes = '',
         payload.item_decisions = item_decisions
     }
 
-    try {
-        const response = await api.post(`/api/v1/approvals/requests/${requestId}/decision`, payload)
-        return response.data
-    } catch (error) {
-        if (error?.response?.status === 404 || error?.response?.status === 401) {
-            // Update in mock store
-            const targetIdx = mockPendingRequests.findIndex(r => r.id === Number(requestId))
-            if (targetIdx !== -1) {
-                const removed = mockPendingRequests.splice(targetIdx, 1)[0]
-                mockHistoryRequests.unshift({
-                    id: removed.id,
-                    document_number: removed.document_number,
-                    document_title: removed.document_title,
-                    document_type: removed.document_type,
-                    status: normalizedDecision === 'approve' ? 'approved' : (normalizedDecision === 'reject' ? 'rejected' : 'revision_requested'),
-                    total_amount: removed.total_amount,
-                    my_action: normalizedDecision,
-                    my_action_label: normalizedDecision === 'approve' ? 'Approved' : (normalizedDecision === 'reject' ? 'Rejected' : 'Revision Requested'),
-                    acted_at: new Date().toISOString(),
-                    notes: notes || 'Processed via ERP Web',
-                    requester: removed.requester,
-                })
-            }
-            return {
-                message: `Approval decision [${normalizedDecision}] processed successfully (Mock Fallback)`,
-                data: { id: requestId, status: normalizedDecision },
-            }
-        }
-        throw error
-    }
+    const response = await api.post(`/api/v1/approvals/requests/${requestId}/decision`, payload)
+    return response.data
 }
 
 export const approveDocument = (requestId, notes = '', expectedStepOrder = null, itemDecisions = []) => {
@@ -230,18 +142,8 @@ export const requestRevisionDocument = (requestId, notes, expectedStepOrder = nu
 }
 
 export const resubmitDocument = async (requestId, payload = {}) => {
-    try {
-        const response = await api.post(`/api/v1/approvals/requests/${requestId}/resubmit`, payload)
-        return response.data
-    } catch (error) {
-        if (error?.response?.status === 404 || error?.response?.status === 401) {
-            return {
-                message: 'Document resubmitted successfully for approval (Mock Fallback)',
-                data: { id: requestId, status: 'pending' },
-            }
-        }
-        throw error
-    }
+    const response = await api.post(`/api/v1/approvals/requests/${requestId}/resubmit`, payload)
+    return response.data
 }
 
 export const resubmitApprovalRequest = resubmitDocument

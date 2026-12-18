@@ -5,6 +5,7 @@ import { getProcurementPlans } from '../../services/procurementPlanServices.js'
 import { showSuccess, showError, showConfirm, showPrompt } from '../../utils/swal.js'
 import { useRfqDeadline } from './useRfqDeadline.js'
 import { formatDate } from '../useFormatter.js'
+import { extractDeliveryAddressSubmitError } from '../../utils/companyAddress.js'
 
 export function useRfqList() {
     const { getDeadlineInfo: getServerDeadlineInfo } = useRfqDeadline()
@@ -264,7 +265,11 @@ export function useRfqList() {
             fetchRfqs(searchQuery.value, pagination.value.current_page)
         } catch (err) {
             console.error('Failed to publish RFQ:', err)
-            showError('Gagal Publikasi', err.response?.data?.message || 'Terjadi kesalahan saat mempublikasikan RFQ.')
+            const deliveryErr = extractDeliveryAddressSubmitError(err, ['delivery_address'])
+            showError(
+                deliveryErr ? 'Alamat Pengiriman Belum Diisi' : 'Gagal Publikasi',
+                deliveryErr || err.response?.data?.message || 'Terjadi kesalahan saat mempublikasikan RFQ.'
+            )
         }
     }
 

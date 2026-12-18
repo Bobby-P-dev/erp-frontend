@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import {
     X,
     ExternalLink,
@@ -29,7 +29,7 @@ import {
     rejectDocument, 
     requestRevisionDocument 
 } from '../../services/approvalServices.js'
-import { showSuccess, showError, showLoading } from '../../utils/swal.js'
+import { showSuccess, showError, showLoading, closeSwal } from '../../utils/swal.js'
 import { useApprovalStore } from '../../stores/approvalStore.js'
 import { useAuthStore } from '../../stores/auth.js'
 import { getQuotationApprovalTracker, decideQuotationApproval } from '../../services/rfqServices.js'
@@ -59,12 +59,28 @@ const authStore = useAuthStore()
 const isLoadingTracker = ref(false)
 const trackerData = ref(null)
 const trackerError = ref('')
+const trackerAccessDenied = ref(false)
+const trackerLoadedForUserId = ref(null)
 let trackerLoad = 0
+let decisionGeneration = 0
+let activeDecisionGen = null
+let isComponentUnmounted = false
 const isQuotationReview = computed(() => props.task?.document_type === 'supplier_quotation')
 const activeWorkflowTab = ref('tiers') // 'lifecycle' | 'tiers'
 
+const isTrackerVerified = computed(() => Boolean(
+    !isLoadingTracker.value
+    && !trackerError.value
+    && !trackerAccessDenied.value
+    && trackerData.value?.request
+    && props.task?.id != null
+    && Number(trackerData.value.request.id) === Number(props.task.id)
+    && trackerLoadedForUserId.value === (authStore.user?.id ?? null)
+))
+
 const effectiveDoc = computed(() => {
-    return trackerData.value?.request || props.task || {}
+    if (!isTrackerVerified.value) return {}
+    return trackerData.value.request
 })
 
 const effectiveItems = computed(() => {
@@ -84,14 +100,12 @@ const isCurrentRequester = computed(() => {
 })
 
 const canUserAct = computed(() => {
-    if (isQuotationReview.value) return !isLoadingTracker.value && !trackerError.value
-        && Number(trackerData.value?.request?.id) === Number(props.task?.id)
-        && trackerData.value?.can_current_user_approve === true
+    if (!isTrackerVerified.value) return false
+    if (isQuotationReview.value) {
+        return trackerData.value?.can_current_user_approve === true
+    }
     if (trackerData.value?.can_current_user_approve !== undefined) {
         return Boolean(trackerData.value.can_current_user_approve)
-    }
-    if (props.task?.can_current_user_approve !== undefined) {
-        return Boolean(props.task.can_current_user_approve)
     }
     // Maker-checker rule: requester cannot self-approve
     if (isCurrentRequester.value) {
@@ -226,19 +240,88 @@ const toggleItemRejection = (itemId, shouldReject) => {
     }
 }
 
-const fetchTracker = async (requestId) => {
-    if (!requestId) return
-    const loadId = ++trackerLoad
+const releaseOwnedLoading = (ownerGen) => {
+    if (activeDecisionGen === ownerGen) {
+        activeDecisionGen = null
+        if (typeof closeSwal === 'function') closeSwal()
+    }
+}
+
+const resetTrackerState = () => {
+    ++trackerLoad
+    ++decisionGeneration
+    if (activeDecisionGen !== null) {
+        activeDecisionGen = null
+        if (typeof closeSwal === 'function') closeSwal()
+    }
+    isLoadingTracker.value = false
     trackerData.value = null
     trackerError.value = ''
+    trackerAccessDenied.value = false
+    trackerLoadedForUserId.value = null
+    showActionDialog.value = false
+    isItemRejectDialogOpen.value = false
+    selectedItemForRejection.value = null
+    itemRejectionStates.value = {}
+}
+
+if (typeof onBeforeUnmount === 'function') {
+    onBeforeUnmount(() => {
+        isComponentUnmounted = true
+        resetTrackerState()
+    })
+}
+
+const fetchTracker = async (requestId) => {
+    if (!requestId) {
+        resetTrackerState()
+        return
+    }
+    const loadId = ++trackerLoad
+    const requestUserId = authStore.user?.id ?? null
+    trackerData.value = null
+    trackerError.value = ''
+    trackerAccessDenied.value = false
+    trackerLoadedForUserId.value = null
+    showActionDialog.value = false
+    isItemRejectDialogOpen.value = false
+    selectedItemForRejection.value = null
+    itemRejectionStates.value = {}
     try {
         isLoadingTracker.value = true
         const response = await (isQuotationReview.value ? getQuotationApprovalTracker : getApprovalTracker)(requestId)
-        if (loadId !== trackerLoad || props.task?.id !== requestId) return
+        if (
+            loadId !== trackerLoad
+            || !isDrawerVisible.value
+            || Number(props.task?.id) !== Number(requestId)
+            || (authStore.user?.id ?? null) !== requestUserId
+        ) {
+            return
+        }
         trackerData.value = response.data
+        trackerLoadedForUserId.value = requestUserId
     } catch (err) {
-        if (loadId !== trackerLoad || props.task?.id !== requestId) return
-        trackerError.value = err.response?.data?.message || 'Gagal memuat approval. Buka kembali untuk memperbarui data.'
+        if (
+            loadId !== trackerLoad
+            || !isDrawerVisible.value
+            || Number(props.task?.id) !== Number(requestId)
+            || (authStore.user?.id ?? null) !== requestUserId
+        ) {
+            return
+        }
+        trackerData.value = null
+        trackerLoadedForUserId.value = null
+        showActionDialog.value = false
+        isItemRejectDialogOpen.value = false
+        selectedItemForRejection.value = null
+        itemRejectionStates.value = {}
+        const status = err?.response?.status
+        if ([401, 403, 404].includes(status)) {
+            trackerAccessDenied.value = true
+            trackerError.value = err.response?.data?.message || 'Anda tidak memiliki akses ke data persetujuan ini atau dokumen tidak ditemukan.'
+        } else {
+            trackerError.value = err.response?.data?.message || 'Gagal memuat approval. Buka kembali untuk memperbarui data.'
+        }
         console.error('Failed to fetch approval tracker:', err)
     } finally {
         if (loadId === trackerLoad) isLoadingTracker.value = false
@@ -250,62 +333,107 @@ watch(isDrawerVisible, (newVal) => {
         activeWorkflowTab.value = 'tiers'
         fetchTracker(props.task.id)
     } else {
-        trackerData.value = null
-        isItemRejectDialogOpen.value = false
-        selectedItemForRejection.value = null
+        resetTrackerState()
     }
 })
 
-watch(() => props.task, (newTask) => {
-    if (isDrawerVisible.value && newTask) {
-        fetchTracker(newTask.id)
+watch(() => props.task?.id, (newTaskId, oldTaskId) => {
+    if (newTaskId !== oldTaskId) {
+        resetTrackerState()
+        if (isDrawerVisible.value && newTaskId) {
+            activeWorkflowTab.value = 'tiers'
+            fetchTracker(newTaskId)
+        }
+    }
+})
+
+watch(() => authStore.user?.id, (newUserId, oldUserId) => {
+    if (newUserId !== oldUserId) {
+        resetTrackerState()
+        if (isDrawerVisible.value && props.task?.id && newUserId) {
+            fetchTracker(props.task.id)
+        }
     }
 })
 
 const openDecision = (actionType) => {
+    if (!canUserAct.value) return
     selectedActionType.value = actionType
     showActionDialog.value = true
 }
 
 const handleActionConfirm = async ({ action, notes, done, fail }) => {
     if (!props.task) return
-    if (isQuotationReview.value && !canUserAct.value) {
+    if (!isTrackerVerified.value || !canUserAct.value) {
         fail('Data atau izin approval belum tersedia. Muat ulang approval.')
         return
     }
+
+    // Capture full decision context synchronously BEFORE any await
+    const decisionGen = ++decisionGeneration
+    activeDecisionGen = decisionGen
+    const requestId = props.task.id
+    const requestUserId = authStore.user?.id ?? null
+    const wasQuotation = isQuotationReview.value
+    const wasPurchaseRequisition = isDocPurchaseRequisition.value
+    const expectedStep = trackerData.value?.request?.current_step_order
+    const docNumber = effectiveDoc.value.document_number || ''
+    const wasAllItemsRejected = isAllItemsRejected.value
+    const rejectedDecisions = (!wasQuotation && action === 'approve' && wasPurchaseRequisition)
+        ? effectiveItems.value
+            .filter(it => itemRejectionStates.value[it.id]?.isRejected && !itemRejectionStates.value[it.id]?.isPermanentlyLocked)
+            .map(it => ({
+                item_id: it.id,
+                action: 'reject',
+                rejection_reason: itemRejectionStates.value[it.id]?.reason || notes || 'Ditolak oleh peninjau.',
+            }))
+        : []
+
+    const isStillSameSessionContext = () => (
+        !isComponentUnmounted
+        && isDrawerVisible.value
+        && Number(props.task?.id) === Number(requestId)
+        && (authStore.user?.id ?? null) === requestUserId
+    )
+
+    const isDecisionStillCurrent = () => (
+        decisionGen === decisionGeneration && isStillSameSessionContext()
+    )
+
     try {
         showLoading('Memproses Keputusan...', 'Mohon tunggu sebentar.')
 
-        const expectedStep = trackerData.value?.request?.current_step_order || props.task.current_step_order
+        if (wasQuotation) {
+            await decideQuotationApproval(requestId, action, notes, expectedStep)
+        } else if (action === 'approve') {
+            await approveDocument(requestId, notes, expectedStep, rejectedDecisions)
+        } else if (action === 'revision') {
+            await requestRevisionDocument(requestId, notes, expectedStep)
+        } else if (action === 'reject') {
+            await rejectDocument(requestId, notes, expectedStep)
+        }
 
-        if (isQuotationReview.value) {
-            await decideQuotationApproval(props.task.id, action, notes, expectedStep)
+        // Guard ALL post-await side effects (count, notifications, dialog callback, emits)
+        if (!isDecisionStillCurrent()) {
+            return
+        }
+
+        activeDecisionGen = null
+
+        if (wasQuotation) {
             showSuccess('Keputusan review tercatat', 'Status quotation telah diperbarui.')
         } else if (action === 'approve') {
-            const rejectedDecisions = isDocPurchaseRequisition.value
-                ? effectiveItems.value
-                    .filter(it => itemRejectionStates.value[it.id]?.isRejected && !itemRejectionStates.value[it.id]?.isPermanentlyLocked)
-                    .map(it => ({
-                        item_id: it.id,
-                        action: 'reject',
-                        rejection_reason: itemRejectionStates.value[it.id]?.reason || notes || 'Ditolak oleh peninjau.',
-                    }))
-                : []
-
-            await approveDocument(props.task.id, notes, expectedStep, rejectedDecisions)
-            if (isAllItemsRejected.value) {
-                showSuccess('Ditolak Otomatis!', `Karena seluruh item ditolak, dokumen ${props.task.document_number} telah ditolak.`)
+            if (wasAllItemsRejected) {
+                showSuccess('Ditolak Otomatis!', `Karena seluruh item ditolak, dokumen ${docNumber} telah ditolak.`)
             } else if (rejectedDecisions.length > 0) {
-                showSuccess('Disetujui Sebagian!', `Dokumen ${props.task.document_number} disetujui dengan ${rejectedDecisions.length} item dicoret/ditolak.`)
+                showSuccess('Disetujui Sebagian!', `Dokumen ${docNumber} disetujui dengan ${rejectedDecisions.length} item dicoret/ditolak.`)
             } else {
-                showSuccess('Disetujui!', `Dokumen ${props.task.document_number} berhasil disetujui.`)
+                showSuccess('Disetujui!', `Dokumen ${docNumber} berhasil disetujui.`)
             }
         } else if (action === 'revision') {
-            await requestRevisionDocument(props.task.id, notes, expectedStep)
-            showSuccess('Permintaan Revisi Terkirim!', `Dokumen ${props.task.document_number} telah dikembalikan kepada pemohon dengan instruksi perbaikan Anda.`)
+            showSuccess('Permintaan Revisi Terkirim!', `Dokumen ${docNumber} telah dikembalikan kepada pemohon dengan instruksi perbaikan Anda.`)
         } else if (action === 'reject') {
-            await rejectDocument(props.task.id, notes, expectedStep)
-            showSuccess('Ditolak!', `Dokumen ${props.task.document_number} telah ditolak.`)
+            showSuccess('Ditolak!', `Dokumen ${docNumber} telah ditolak.`)
         }
 
         approvalStore.decrementCountOptimistic()
@@ -314,22 +442,69 @@ const handleActionConfirm = async ({ action, notes, done, fail }) => {
         emit('action-success')
         emit('close')
     } catch (error) {
-        if (isQuotationReview.value) {
-            const message = error.response?.data?.message || 'Gagal memproses review quotation.'
-            fail(message)
-            await fetchTracker(props.task.id)
-            emit('refresh-requested')
-            showError('Review belum diproses', message)
+        // Ignore stale error responses completely so new task/user context is never corrupted
+        if (!isDecisionStillCurrent()) {
             return
         }
-        if (error.response?.status === 409) {
-            fail('Tahapan persetujuan telah diselesaikan oleh approver lain. Data akan diperbarui.')
-            fetchTracker(props.task.id)
+
+        // Immediately release the global loading dialog owned by this decision
+        // before resetting or starting async revalidation
+        releaseOwnedLoading(decisionGen)
+
+        const status = error?.response?.status
+        const isAccessError = [401, 403, 404].includes(status)
+
+        if (wasQuotation) {
+            const message = error.response?.data?.message || 'Gagal memproses review quotation.'
+            fail(message)
+            if (isAccessError) {
+                resetTrackerState()
+            }
+            const revalGen = decisionGeneration
+            if (isStillSameSessionContext()) {
+                await fetchTracker(requestId)
+            }
+            if (decisionGeneration === revalGen && isStillSameSessionContext()) {
+                emit('refresh-requested')
+                showError('Review belum diproses', message)
+            }
+            return
+        }
+
+        if (isAccessError) {
+            const msg = error.response?.data?.message || 'Anda tidak lagi memiliki izin untuk memproses persetujuan dokumen ini.'
+            fail(msg)
+            resetTrackerState()
+            const revalGen = decisionGeneration
+            showError('Akses Ditolak', msg, error)
+            if (isStillSameSessionContext()) {
+                await fetchTracker(requestId)
+            }
+            if (decisionGeneration === revalGen && isStillSameSessionContext()) {
+                emit('refresh-requested')
+            }
+            return
+        }
+
+        if (status === 409) {
+            const conflictMsg = error.response?.data?.message || 'Tahapan persetujuan telah diselesaikan oleh approver lain. Data akan diperbarui.'
+            fail(conflictMsg)
+            resetTrackerState()
+            const revalGen = decisionGeneration
+            showError('Konflik Persetujuan', conflictMsg, error)
+            if (isStillSameSessionContext()) {
+                await fetchTracker(requestId)
+            }
+            if (decisionGeneration === revalGen && isStillSameSessionContext()) {
+                emit('refresh-requested')
+            }
         } else {
             const msg = error.response?.data?.message || 'Gagal memproses persetujuan dokumen.'
             fail(msg)
             showError('Gagal!', msg, error)
         }
+    } finally {
+        releaseOwnedLoading(decisionGen)
     }
 }
 
@@ -373,11 +548,11 @@ const formatQuantity = (value) => {
                         <div>
                             <div class="flex flex-wrap items-center gap-2.5">
                                 <h3 id="approval-review-title" class="text-base font-bold text-slate-900 tracking-tight">
-                                    {{ effectiveDoc.document_number || 'Review Dokumen' }}
+                                    {{ isTrackerVerified ? (effectiveDoc.document_number || 'Review Dokumen') : 'Review Dokumen' }}
                                 </h3>
-                                <ApprovalBadge :status="effectiveDoc.status || 'pending'" size="sm" appearance="subtle" />
+                                <ApprovalBadge v-if="isTrackerVerified" :status="effectiveDoc.status || 'pending'" size="sm" appearance="subtle" />
                             </div>
-                            <p class="text-xs text-slate-500 capitalize mt-0.5">
+                            <p v-if="isTrackerVerified" class="text-xs text-slate-500 capitalize mt-0.5">
                                 {{ effectiveDoc.document_type_label || String(effectiveDoc.document_type || '').replace(/_/g, ' ') }}
                             </p>
                         </div>
@@ -395,7 +570,35 @@ const formatQuantity = (value) => {
 
                 <!-- MODAL CONTENT (Scrollable) -->
                 <div class="review-body flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5 overscroll-contain">
-                    <p v-if="isQuotationReview && trackerError" role="alert" class="text-sm text-rose-800 mb-4">{{ trackerError }}</p>
+                    <div
+                        v-if="trackerAccessDenied"
+                        role="alert"
+                        data-testid="approval-tracker-access-denied"
+                        class="rounded-xl border border-rose-200 bg-rose-50 p-5 text-sm text-rose-900 space-y-2"
+                    >
+                        <p class="font-semibold">Akses Data Persetujuan Tidak Tersedia</p>
+                        <p class="text-rose-800">{{ trackerError }}</p>
+                    </div>
+                    <div
+                        v-else-if="isLoadingTracker || (!isTrackerVerified && !trackerError)"
+                        role="status"
+                        aria-live="polite"
+                        data-testid="approval-tracker-loading"
+                        class="rounded-xl border border-slate-200 bg-slate-50 p-8 text-center text-sm text-slate-600 space-y-2"
+                    >
+                        <div class="w-6 h-6 border-2 border-[#014BAA] border-t-transparent rounded-full animate-spin mx-auto"></div>
+                        <p class="font-medium">Memuat data persetujuan terbaru…</p>
+                    </div>
+                    <div
+                        v-else-if="trackerError"
+                        role="alert"
+                        data-testid="approval-tracker-error"
+                        class="rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900 space-y-2"
+                    >
+                        <p class="font-semibold">Data Persetujuan Belum Dapat Dimuat</p>
+                        <p class="text-amber-800">{{ trackerError }}</p>
+                    </div>
+                    <template v-else>
                     <ApprovalReviewSummary :key="`summary-${props.task?.id}`" :document="effectiveDoc" :currency="isQuotationReview ? effectiveDoc.supplier_quotation?.currency || 'IDR' : 'IDR'" :format-date="formatDate" />
                     <ReviewDisclosure v-if="isQuotationReview && effectiveDoc.supplier_quotation" :key="`quotation-${props.task?.id}`" title="Ketentuan quotation" :description="`${effectiveDoc.supplier_quotation.supplier?.name || 'Supplier'} · Versi ${effectiveDoc.supplier_quotation.review_version}`">
                         <dl class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm text-slate-700">
@@ -643,6 +846,7 @@ const formatQuantity = (value) => {
                             :isLoading="isLoadingTracker"
                         />
                     </ReviewDisclosure>
+                    </template>
                 </div>
 
                 <!-- MODAL FOOTER (Decision Action Bar) -->

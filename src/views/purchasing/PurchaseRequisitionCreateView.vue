@@ -65,6 +65,8 @@ const {
     employeePosition,
     employeeCompanyName,
     employeeDivisionName,
+    deliveryAddressPreview,
+    refreshDeliveryAddress,
 
     // Actions
     addItemRow,
@@ -201,7 +203,9 @@ onMounted(() => {
                     :pdf-retry-state="pdfRetryState"
                     :is-submitting="isSubmitting || isConfirmingSubmit"
                     :is-save-recovery-locked="isSaveRecoveryLocked"
+                    :delivery-address-preview="deliveryAddressPreview"
                     @retry-pdf="retryPdfOperation"
+                    @refresh-delivery-address="refreshDeliveryAddress"
                 />
             <!-- LANGKAH 1: INFO PENGAJUAN -->
             <PRHeaderSection
@@ -260,7 +264,10 @@ onMounted(() => {
                 :total-estimated-amount="totalEstimatedAmount"
                 :total-estimated-amount-in-base="totalEstimatedAmountInBase"
                 :format-display-date="formatDisplayDate"
+                :delivery-address-preview="deliveryAddressPreview"
+                :delivery-address-server-error="errors['direct_purchase_terms.delivery_address'] || ''"
                 @go-to-step="goToStep"
+                @refresh-delivery-address="refreshDeliveryAddress"
             />
             </fieldset>
 

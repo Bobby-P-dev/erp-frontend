@@ -530,7 +530,7 @@ const handleCancelShipment = async (shipment) => {
                         <span class="text-xs text-slate-500 block">Alamat Pengiriman (Komersial)</span>
                         <span class="text-xs text-slate-700 flex items-start gap-1.5 mt-0.5">
                             <MapPin class="w-3.5 h-3.5 text-slate-400 mt-0.5 shrink-0" />
-                            <span>{{ po.delivery_address || 'Sesuai dokumen PO' }}</span>
+                            <span class="whitespace-pre-line break-words select-text">{{ po.delivery_address || 'Belum dicantumkan' }}</span>
                         </span>
                     </div>
                 </div>

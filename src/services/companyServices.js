@@ -1,4 +1,4 @@
-import api from './api'
+import api from './api.js'
 
 export const createCompanies = async (data) => {
     const response = await api.post('/api/v1/companies/store', data)
@@ -6,8 +6,15 @@ export const createCompanies = async (data) => {
     return response.data
 }
 
-export const getCompanies = async (search = '', page = 1) => {
-    const response = await api.get(`/api/v1/companies/get-all?search=${search}&page=${page}`)
+export const getCompanies = async (search = '', page = 1, config = {}) => {
+    const response = await api.get('/api/v1/companies/get-all', {
+        ...config,
+        params: {
+            search,
+            page,
+            ...(config?.params || {}),
+        },
+    })
 
     return response.data
 }

@@ -1,15 +1,20 @@
 import { ref, computed, onMounted, watch, nextTick } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
+import { useAuthStore } from '../../stores/auth.js'
 import { createRfq, publishRfq } from '../../services/rfqServices.js'
 import { getProcurementPlans, showProcurementPlan } from '../../services/procurementPlanServices.js'
 import { useRfqSupplierCandidates } from './useRfqSupplierCandidates.js'
+import { useCompanyDeliveryAddress } from '../useCompanyDeliveryAddress.js'
 import { searchUnits } from '../../services/unitServices.js'
 import { buildRfqDraftPayload, validateRfqDraft, newInitialNeedItem } from '../../utils/rfqSource.js'
+import { extractDeliveryAddressSubmitError, normalizeCompanyId } from '../../utils/companyAddress.js'
 import { showLoading, showSuccess, showError, showToast, closeSwal } from '../../utils/swal.js'
 
 export function useRfqCreateForm() {
     const router = useRouter()
     const route = useRoute()
+    const authStore = useAuthStore()
+    const deliveryAddressPreview = useCompanyDeliveryAddress()
 
     // States
     const isSubmitting = ref(false)
@@ -91,15 +96,27 @@ export function useRfqCreateForm() {
         }))
     })
 
+    const resolvePlanCompanyId = (plan) => {
+        if (!plan) return null
+        return normalizeCompanyId(
+            plan.company_id
+            ?? plan.company?.id
+            ?? plan.purchase_requisition?.company_id
+            ?? plan.purchase_requisition?.company?.id
+        )
+    }
+
     const availableAdditionalPlanOptions = computed(() => {
         const primaryId = Number(form.value.procurement_plan_id || 0)
-        const primaryCompanyId = selectedPlan.value?.company_id || selectedPlan.value?.purchase_requisition?.company_id || null
+        const primaryCompanyId = resolvePlanCompanyId(selectedPlan.value)
+            ?? resolvePlanCompanyId(procurementPlans.value.find(p => Number(p.id) === primaryId))
 
         return procurementPlans.value
             .filter(p => {
                 if (Number(p.id) === primaryId) return false
-                if (primaryCompanyId && p.company_id && Number(p.company_id) !== Number(primaryCompanyId)) return false
-                return true
+                const candidateCompanyId = resolvePlanCompanyId(p)
+                if (!primaryCompanyId || !candidateCompanyId) return false
+                return candidateCompanyId === primaryCompanyId
             })
             .map(p => ({
                 value: p.id,
@@ -114,7 +131,6 @@ export function useRfqCreateForm() {
         title: '',
         issue_date: new Date().toISOString().substring(0, 10),
         deadline_date: '',
-        delivery_address: 'Kawasan Industri Bekasi Blok C-12, PT Padma Soode Indonesia',
         payment_terms_requested: 'Tempo 60 Hari',
         notes: ''
     })
@@ -122,6 +138,86 @@ export function useRfqCreateForm() {
     // Item lines from selected procurement plan
     const planItems = ref([])
     const isInitialSource = computed(() => form.value.source_type === 'initial_need')
+
+    const syncDeliveryAddressPreview = async ({ forceRefresh = false } = {}) => {
+        if (isInitialSource.value) {
+            const actorCompany = authStore.profile?.company || authStore.user?.employee?.company || null
+            const actorCompanyId = normalizeCompanyId(
+                actorCompany?.id
+                ?? authStore.profile?.company_id
+                ?? authStore.user?.employee?.company_id
+            )
+            if (!actorCompanyId) {
+                deliveryAddressPreview.reset()
+                return
+            }
+            await deliveryAddressPreview.loadForCompany(actorCompanyId, {
+                company: forceRefresh ? null : actorCompany,
+                companyName: actorCompany?.name || '',
+                companyCode: actorCompany?.code || '',
+                forceRefresh,
+            })
+            return
+        }
+
+        const primaryId = Number(form.value.procurement_plan_id || 0)
+        if (!primaryId) {
+            deliveryAddressPreview.reset()
+            return
+        }
+        const plan = selectedPlan.value && Number(selectedPlan.value.id) === primaryId
+            ? selectedPlan.value
+            : procurementPlans.value.find(p => Number(p.id) === primaryId) || null
+        const planCompanyId = resolvePlanCompanyId(plan)
+        if (!planCompanyId) {
+            deliveryAddressPreview.reset()
+            return
+        }
+        const planCompany = plan?.company || plan?.purchase_requisition?.company || null
+        await deliveryAddressPreview.loadForCompany(planCompanyId, {
+            company: forceRefresh ? null : planCompany,
+            companyName: planCompany?.name || '',
+            companyCode: planCompany?.code || '',
+            forceRefresh,
+        })
+    }
+
+    const refreshDeliveryAddress = async () => {
+        if (fieldErrors.value.delivery_address) {
+            const next = { ...fieldErrors.value }
+            delete next.delivery_address
+            fieldErrors.value = next
+        }
+        return syncDeliveryAddressPreview({ forceRefresh: true })
+    }
+
+    watch(
+        () => authStore.user?.id,
+        (newUserId, oldUserId) => {
+            if (newUserId !== oldUserId) {
+                deliveryAddressPreview.clearCache()
+                if (!newUserId) {
+                    deliveryAddressPreview.reset()
+                }
+            }
+        }
+    )
+
+    watch(
+        () => [
+            isInitialSource.value,
+            form.value.procurement_plan_id,
+            selectedPlan.value?.id,
+            authStore.profile?.company_id,
+            authStore.profile?.company?.id,
+            authStore.user?.employee?.company_id,
+        ],
+        () => {
+            syncDeliveryAddressPreview()
+        },
+        { immediate: true }
+    )
+
     const changeSource = source => {
         if (isSubmitting.value || source === form.value.source_type) return
         ++planLoadVersion
@@ -135,8 +231,13 @@ export function useRfqCreateForm() {
         planItems.value = []
         initialItems.value = []
         fieldErrors.value = {}
-        if (source === 'initial_need') addInitialItem()
-        else if (!procurementPlans.value.length) fetchAvailablePlans()
+        deliveryAddressPreview.reset()
+        if (source === 'initial_need') {
+            addInitialItem()
+            syncDeliveryAddressPreview()
+        } else if (!procurementPlans.value.length) {
+            fetchAvailablePlans()
+        }
     }
 
     const activeItems = computed(() => {
@@ -258,7 +359,16 @@ export function useRfqCreateForm() {
     }
 
     const onPlanChange = async () => {
-        additionalPlanIds.value = additionalPlanIds.value.filter(id => Number(id) !== Number(form.value.procurement_plan_id))
+        const primaryId = Number(form.value.procurement_plan_id || 0)
+        const primaryMeta = procurementPlans.value.find(p => Number(p.id) === primaryId)
+        const primaryCompanyId = resolvePlanCompanyId(primaryMeta)
+        additionalPlanIds.value = additionalPlanIds.value.filter(id => {
+            if (Number(id) === primaryId) return false
+            if (!primaryCompanyId) return true
+            const candidate = procurementPlans.value.find(p => Number(p.id) === Number(id))
+            const candidateCompanyId = resolvePlanCompanyId(candidate)
+            return !candidateCompanyId || candidateCompanyId === primaryCompanyId
+        })
         await syncCombinedPlanItems(false)
     }
 
@@ -311,7 +421,14 @@ export function useRfqCreateForm() {
                 try {
                     await publishRfq(createdRfq.id)
                 } catch (error) {
-                    showError('Draf tersimpan, publikasi belum berhasil', error.response?.data?.message || 'Buka detail tender untuk mencoba publikasi kembali. Tidak perlu membuat draf baru.')
+                    const deliveryErr = extractDeliveryAddressSubmitError(error, ['delivery_address'])
+                    const detailMsg = deliveryErr
+                        || error.response?.data?.message
+                        || 'Buka detail tender untuk mencoba publikasi kembali. Tidak perlu membuat draf baru.'
+                    await showError(
+                        'Draf tersimpan, publikasi belum berhasil',
+                        `${detailMsg} Draf ${createdRfq.rfq_number || `#${createdRfq.id}`} sudah tersimpan; Anda dapat mencoba publikasi ulang dari halaman detail tanpa membuat RFQ baru.`
+                    )
                     router.push({ name: 'user.purchasing.rfq.detail', params: { id: createdRfq.id } })
                     return
                 }
@@ -396,6 +513,8 @@ export function useRfqCreateForm() {
         onPlanChange,
         selectAllItems,
         removeSupplier,
-        handleSubmit
+        handleSubmit,
+        deliveryAddressPreview,
+        refreshDeliveryAddress,
     }
 }

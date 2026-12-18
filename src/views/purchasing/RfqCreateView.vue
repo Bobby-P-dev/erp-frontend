@@ -32,7 +32,9 @@ const {
     getPlanPurposeSummary,
     getPlanDivisionSummary,
     selectAllItems,
-    handleSubmit
+    handleSubmit,
+    deliveryAddressPreview,
+    refreshDeliveryAddress,
 } = useRfqCreateForm()
 </script>
 
@@ -103,7 +105,12 @@ const {
             />
 
             <!-- Step 2: Informasi Tender & Ketentuan -->
-            <RfqTermsFormSection :form="form" :errors="fieldErrors" />
+            <RfqTermsFormSection
+                :form="form"
+                :errors="fieldErrors"
+                :delivery-address-preview="deliveryAddressPreview"
+                @refresh-delivery-address="refreshDeliveryAddress"
+            />
 
             <!-- Step 3: Rincian Item yang Ditenderkan -->
             <RfqItemsTableSection

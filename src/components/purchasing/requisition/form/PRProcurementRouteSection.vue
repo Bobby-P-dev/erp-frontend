@@ -1,8 +1,9 @@
 <script setup>
-import { computed, ref, watch, onBeforeUnmount } from 'vue'
+import { computed, ref, unref, watch, onBeforeUnmount } from 'vue'
 import { Building2, FileSearch, FileText, Info, Loader2, RefreshCw, Route, Trash2, Upload, X } from '@lucide/vue'
 import AsyncSearchPicker from '@/components/ui/AsyncSearchPicker.vue'
 import ReferenceSourceDisplay from '@/components/purchasing/ReferenceSourceDisplay.vue'
+import CompanyDeliveryAddressPreview from '@/components/purchasing/CompanyDeliveryAddressPreview.vue'
 import { getSuppliers } from '@/services/supplierServices.js'
 import { getPurchaseOrderReferences } from '@/services/purchaseOrderServices.js'
 import {
@@ -23,9 +24,10 @@ const props = defineProps({
     pdfRetryState: { type: Object, default: null },
     isSubmitting: { type: Boolean, default: false },
     isSaveRecoveryLocked: { type: Boolean, default: false },
+    deliveryAddressPreview: { type: Object, default: null },
 })
 
-const emit = defineEmits(['retry-pdf'])
+const emit = defineEmits(['retry-pdf', 'refresh-delivery-address'])
 
 // Ensure Phase 3 reference_source fields exist even when mounted in isolated harnesses
 if (props.form.reference_source_mode === undefined) props.form.reference_source_mode = REFERENCE_SOURCE_TYPES.NONE
@@ -972,16 +974,15 @@ onBeforeUnmount(() => {
                                     />
                                 </div>
                                 <div>
-                                    <label for="pr-delivery-address" class="block text-sm font-semibold text-slate-800">
-                                        Alamat pengiriman barang
-                                    </label>
-                                    <textarea
-                                        id="pr-delivery-address"
-                                        v-model="form.direct_purchase_terms.delivery_address"
-                                        maxlength="2000"
-                                        rows="3"
-                                        placeholder="Alamat penerimaan barang"
-                                        class="mt-1.5 min-h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-base text-slate-900 placeholder:text-slate-400 outline-none transition-colors focus:border-[#014BAA] focus:ring-2 focus:ring-blue-100"
+                                    <CompanyDeliveryAddressPreview
+                                        container-id="pr-delivery-address-preview"
+                                        :status="unref(deliveryAddressPreview?.status) || 'unselected'"
+                                        :company-label="unref(deliveryAddressPreview?.companyDisplayLabel) || ''"
+                                        :address="unref(deliveryAddressPreview?.address) ?? null"
+                                        :error-message="unref(deliveryAddressPreview?.errorMessage) || ''"
+                                        :server-error="errors['direct_purchase_terms.delivery_address'] || ''"
+                                        unselected-text="Perusahaan pemohon belum ditentukan sehingga alamat pengiriman belum dapat dimuat."
+                                        @refresh="emit('refresh-delivery-address')"
                                     />
                                 </div>
                             </div>
@@ -1019,8 +1020,8 @@ onBeforeUnmount(() => {
                             <dd class="text-slate-900">{{ form.direct_purchase_terms.payment_terms || 'Belum diisi' }}</dd>
                         </div>
                         <div class="sm:col-span-2">
-                            <dt class="text-slate-600">Alamat pengiriman barang</dt>
-                            <dd class="whitespace-pre-line text-slate-900">{{ form.direct_purchase_terms.delivery_address || 'Belum diisi' }}</dd>
+                            <dt class="text-slate-600">Alamat pengiriman</dt>
+                            <dd class="whitespace-pre-line break-words text-slate-900">{{ form.direct_purchase_terms.delivery_address || 'Belum dicantumkan' }}</dd>
                         </div>
                     </dl>
                     <p class="text-sm leading-relaxed text-blue-900">

@@ -9,6 +9,7 @@ import {
 } from '@lucide/vue'
 import { formatCurrency, formatDate } from '../../../composables/useFormatter.js'
 import ReferenceSourceDisplay from '../ReferenceSourceDisplay.vue'
+import SubmissionHistoryPanel from '../SubmissionHistoryPanel.vue'
 
 const props = defineProps({
     item: {
@@ -192,11 +193,19 @@ const totalLabel = computed(() => {
                 </div>
                 <div>
                     <span class="text-xs font-medium text-slate-500 block">Alamat Pengiriman</span>
-                    <p class="font-medium text-slate-800 mt-0.5 whitespace-pre-line break-words">
-                        {{ item.direct_purchase_terms?.delivery_address || 'Belum diisi' }}
+                    <p class="font-medium text-slate-800 mt-0.5 whitespace-pre-line break-words select-text">
+                        {{ item.direct_purchase_terms?.delivery_address || 'Belum dicantumkan' }}
                     </p>
                 </div>
             </div>
         </div>
+
+        <SubmissionHistoryPanel
+            v-if="Array.isArray(item.approval_request?.submission_history) && item.approval_request.submission_history.length > 0"
+            :submission-round="item.approval_request?.submission_round ?? null"
+            :submission-history="item.approval_request.submission_history"
+            :pr-id="item.id || null"
+            :currency="item.currency || 'IDR'"
+        />
     </div>
 </template>

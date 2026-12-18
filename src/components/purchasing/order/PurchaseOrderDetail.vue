@@ -325,7 +325,7 @@ async function handleDestinationConflict({ message }) {
 }
 
 async function openEdit() {
-    editForm.value = Object.fromEntries(['po_date', 'expected_delivery_date', 'payment_terms', 'delivery_address', 'shipping_cost', 'notes'].map(key => [key, po.value[key] ?? (key === 'shipping_cost' ? 0 : '')]))
+    editForm.value = Object.fromEntries(['po_date', 'expected_delivery_date', 'payment_terms', 'shipping_cost', 'notes'].map(key => [key, po.value[key] ?? (key === 'shipping_cost' ? 0 : '')]))
     editing.value = true
     await nextTick()
     editSection.value?.querySelector('input')?.focus()
@@ -430,7 +430,16 @@ async function cancel() {
                         <label v-if="!fromApprovedPr">Target pengiriman<input v-model="editForm.expected_delivery_date" type="date" /></label>
                         <label v-if="!fromApprovedPr">Syarat pembayaran<input v-model="editForm.payment_terms" maxlength="255" type="text" /></label>
                         <label v-if="!fromApprovedPr">Biaya pengiriman ({{ po.currency || 'IDR' }})<input v-model="editForm.shipping_cost" type="number" min="0" step="0.01" /></label>
-                        <label v-if="!fromApprovedPr" class="sm:col-span-2">Alamat pengiriman<textarea v-model="editForm.delivery_address" rows="2" maxlength="2000" /></label>
+                        <div v-if="!fromApprovedPr" class="sm:col-span-2 space-y-1.5">
+                            <span class="block text-sm font-medium text-slate-600">Alamat pengiriman (read-only)</span>
+                            <div
+                                data-testid="po-edit-readonly-delivery-address"
+                                class="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm leading-relaxed text-slate-800 whitespace-pre-line break-words select-text"
+                            >
+                                {{ po.delivery_address || 'Belum dicantumkan' }}
+                            </div>
+                            <p class="text-xs text-slate-500">Alamat pengiriman mengikuti dokumen sumber dan tidak dapat diubah manual.</p>
+                        </div>
                         <label class="sm:col-span-2">Catatan tambahan<textarea v-model="editForm.notes" rows="2" maxlength="2000" /></label>
                     </fieldset>
                     <div class="flex flex-wrap justify-end gap-2"><button data-detail-cancel type="button" class="secondary-action" :disabled="busy" @click="closeEdit">Batal</button><BaseButton type="submit" size="sm" :disabled="busy">{{ busy ? 'Menyimpan…' : 'Simpan perubahan' }}</BaseButton></div>
@@ -688,7 +697,7 @@ async function cancel() {
                     <dl class="po-info-grid grid grid-cols-1 gap-5 rounded-xl border border-slate-200/80 bg-white p-5 sm:grid-cols-2">
                         <div><dt><Truck class="size-4" aria-hidden="true" />Target pengiriman</dt><dd>{{ formatDate(po.expected_delivery_date) }}</dd></div>
                         <div><dt><Wallet class="size-4" aria-hidden="true" />Syarat pembayaran</dt><dd>{{ po.payment_terms || 'Belum dicantumkan' }}</dd></div>
-                        <div class="sm:col-span-2 sm:border-t sm:border-slate-100 sm:pt-4"><dt><MapPin class="size-4" aria-hidden="true" />Alamat tujuan (komersial)</dt><dd class="whitespace-pre-line">{{ po.delivery_address || 'Belum dicantumkan' }}</dd></div>
+                        <div class="sm:col-span-2 sm:border-t sm:border-slate-100 sm:pt-4"><dt><MapPin class="size-4" aria-hidden="true" />Alamat tujuan (komersial)</dt><dd class="whitespace-pre-line break-words select-text">{{ po.delivery_address || 'Belum dicantumkan' }}</dd></div>
                         <div class="sm:col-span-2 sm:border-t sm:border-slate-100 sm:pt-4"><dt><MessageSquareText class="size-4" aria-hidden="true" />Catatan pesanan</dt><dd class="whitespace-pre-line">{{ po.notes || 'Tidak ada catatan tambahan.' }}</dd></div>
                     </dl>
                     <div class="rounded-xl border border-slate-200/80 bg-slate-50/70 p-5"><h5 class="flex items-center gap-2 font-medium text-slate-900"><BadgeCheck class="size-4 text-blue-700" aria-hidden="true" />Konfirmasi pemasok</h5><p class="mt-2 text-sm text-slate-600">{{ po.acknowledged_at ? `${po.acknowledged_by_name || 'Pemasok'} · ${formatDateTime(po.acknowledged_at)}` : 'Belum ada konfirmasi dari pemasok.' }}</p><p v-if="po.vendor_notes" class="mt-3 whitespace-pre-line text-sm text-slate-600">{{ po.vendor_notes }}</p></div>

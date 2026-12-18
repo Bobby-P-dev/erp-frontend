@@ -18,6 +18,7 @@ import { uploadFile } from '@/services/fileServices.js'
 import { showLoading, showSuccess, showError, showConfirm, showPrompt, showToast } from '@/utils/swal.js'
 import { purchaseOrderValidityErrors, quotationDateOrderError, quotationApiError } from '@/utils/quotationValidity.js'
 import { useRfqDeadline } from '@/composables/purchasing/useRfqDeadline.js'
+import { extractDeliveryAddressSubmitError } from '@/utils/companyAddress.js'
 
 export function useRfqDetail() {
     const router = useRouter()
@@ -317,7 +318,11 @@ export function useRfqDetail() {
             await showSuccess('Tender RFQ berhasil diterbitkan dan portal vendor telah diaktifkan!')
             fetchRfqDetail()
         } catch (err) {
-            showError(err.response?.data?.message || 'Gagal menerbitkan tender RFQ')
+            const deliveryErr = extractDeliveryAddressSubmitError(err, ['delivery_address'])
+            showError(
+                deliveryErr ? 'Alamat Pengiriman Belum Diisi' : 'Gagal Publikasi',
+                deliveryErr || err.response?.data?.message || 'Gagal menerbitkan tender RFQ'
+            )
         }
     }
 

@@ -1,6 +1,8 @@
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
+import { useCompanyDeliveryAddress } from '@/composables/useCompanyDeliveryAddress.js'
+import { normalizeCompanyId } from '@/utils/companyAddress.js'
 import {
     createPurchaseRequisition,
     showPurchaseRequisition,
@@ -127,7 +129,7 @@ export function usePurchaseRequisitionForm() {
         procurement_route: 'standard',
         direct_supplier_id: null,
         direct_supplier_name: '',
-        direct_purchase_terms: { payment_terms: '', delivery_address: '', reference: '' },
+        direct_purchase_terms: { payment_terms: '', reference: '' },
         reference_source_mode: REFERENCE_SOURCE_TYPES.NONE,
         reference_po_id: null,
         reference_po_number: '',
@@ -391,18 +393,97 @@ export function usePurchaseRequisitionForm() {
     })
 
     const employeeCompanyName = computed(() => {
-        if (isEditMode.value && (existingCompany.value?.name || form.value.company_id)) {
-            return existingCompany.value?.name || companies.value.find(c => c.id === form.value.company_id)?.name || 'PADMA SOODE INDONESIA (PSI)'
+        const cid = normalizeCompanyId(form.value.company_id)
+        if (isEditMode.value && (existingCompany.value?.name || cid)) {
+            return existingCompany.value?.name
+                || companies.value.find(c => normalizeCompanyId(c.id) === cid)?.name
+                || 'Belum ditentukan'
         }
-        return authStore.profile?.company?.name || companies.value.find(c => c.id === form.value.company_id)?.name || 'PADMA SOODE INDONESIA (PSI)'
+        return authStore.profile?.company?.name
+            || companies.value.find(c => normalizeCompanyId(c.id) === cid)?.name
+            || 'Belum ditentukan'
     })
 
     const employeeDivisionName = computed(() => {
-        if (isEditMode.value && (existingDivision.value?.name || form.value.division_id)) {
-            return existingDivision.value?.name || divisions.value.find(d => d.id === form.value.division_id)?.name || 'SISTEM & AUDIT (IT)'
+        const did = Number(form.value.division_id) || null
+        if (isEditMode.value && (existingDivision.value?.name || did)) {
+            return existingDivision.value?.name
+                || divisions.value.find(d => Number(d.id) === did)?.name
+                || 'Belum ditentukan'
         }
-        return authStore.profile?.division?.name || divisions.value.find(d => d.id === form.value.division_id)?.name || 'SISTEM & AUDIT (IT)'
+        return authStore.profile?.division?.name
+            || divisions.value.find(d => Number(d.id) === did)?.name
+            || 'Belum ditentukan'
     })
+
+    // Company delivery address preview for direct_supplier route
+    const deliveryAddressPreview = useCompanyDeliveryAddress()
+
+    const findKnownCompanyObject = (companyId) => {
+        const targetId = normalizeCompanyId(companyId)
+        if (!targetId) return null
+        const candidates = [
+            existingCompany.value,
+            authStore.profile?.company,
+            authStore.user?.employee?.company,
+            ...companies.value,
+        ]
+        return candidates.find(c => c && normalizeCompanyId(c.id) === targetId) || null
+    }
+
+    const syncDeliveryAddressPreview = async ({ forceRefresh = false } = {}) => {
+        if (form.value.procurement_route !== 'direct_supplier') {
+            deliveryAddressPreview.reset()
+            return
+        }
+        const targetId = normalizeCompanyId(form.value.company_id)
+        if (!targetId) {
+            deliveryAddressPreview.reset()
+            return
+        }
+        const known = findKnownCompanyObject(targetId)
+        await deliveryAddressPreview.loadForCompany(targetId, {
+            company: forceRefresh ? null : known,
+            companyName: known?.name || '',
+            companyCode: known?.code || '',
+            forceRefresh,
+        })
+    }
+
+    const refreshDeliveryAddress = async () => {
+        if (errors.value['direct_purchase_terms.delivery_address']) {
+            delete errors.value['direct_purchase_terms.delivery_address']
+        }
+        return syncDeliveryAddressPreview({ forceRefresh: true })
+    }
+
+    watch(
+        () => authStore.user?.id,
+        (newUserId, oldUserId) => {
+            if (newUserId !== oldUserId) {
+                deliveryAddressPreview.clearCache()
+                if (!newUserId) {
+                    deliveryAddressPreview.reset()
+                }
+            }
+        }
+    )
+
+    watch(
+        () => [form.value.procurement_route, form.value.company_id],
+        ([routeVal, companyId], oldValues = []) => {
+            const [, oldCompanyId] = Array.isArray(oldValues) ? oldValues : []
+            if (companyId !== oldCompanyId && errors.value['direct_purchase_terms.delivery_address']) {
+                delete errors.value['direct_purchase_terms.delivery_address']
+            }
+            if (routeVal === 'direct_supplier' && companyId) {
+                syncDeliveryAddressPreview()
+            } else {
+                deliveryAddressPreview.reset()
+            }
+        },
+        { immediate: true }
+    )
 
     // Fetch existing PR data for edit mode
     const fetchExistingPr = async (id) => {
@@ -446,7 +527,10 @@ export function usePurchaseRequisitionForm() {
             form.value.procurement_route = pr.procurement_route || 'standard'
             form.value.direct_supplier_id = pr.direct_supplier_id || null
             form.value.direct_supplier_name = pr.direct_supplier?.name || ''
-            form.value.direct_purchase_terms = { payment_terms: '', delivery_address: '', reference: '', ...(pr.direct_purchase_terms || {}) }
+            form.value.direct_purchase_terms = {
+                payment_terms: pr.direct_purchase_terms?.payment_terms || '',
+                reference: pr.direct_purchase_terms?.reference || '',
+            }
             hydrateReferenceSourceFromPr(pr)
             form.value.requester_id = pr.requester_id || pr.requester?.id || authStore.user?.id || null
             form.value.request_date = pr.request_date ? String(pr.request_date).split('T')[0] : today
@@ -508,12 +592,19 @@ export function usePurchaseRequisitionForm() {
                     form.value.requester_id = authStore.user.id
                 }
 
-                const userCompanyId = authStore.profile?.company?.id || authStore.profile?.company_id || (companies.value.length > 0 ? companies.value[0].id : 6)
+                const userCompanyId = normalizeCompanyId(
+                    authStore.profile?.company?.id
+                    || authStore.profile?.company_id
+                    || authStore.user?.employee?.company_id
+                )
                 if (userCompanyId) {
                     form.value.company_id = userCompanyId
                 }
 
-                const userDivId = authStore.profile?.division?.id || authStore.profile?.division_id || 5
+                const userDivId = authStore.profile?.division?.id
+                    || authStore.profile?.division_id
+                    || authStore.user?.employee?.division_id
+                    || null
                 if (userDivId) {
                     form.value.division_id = userDivId
                 }
@@ -551,7 +642,11 @@ export function usePurchaseRequisitionForm() {
         }
     }, { immediate: true })
 
+    let divisionRequestSeq = 0
+    let approvalConfigRequestSeq = 0
+
     const fetchDivisionsForCompany = async (companyId) => {
+        const seq = ++divisionRequestSeq
         if (!companyId) {
             divisions.value = []
             return
@@ -559,6 +654,7 @@ export function usePurchaseRequisitionForm() {
 
         try {
             const optsRes = await getApprovalOptions({ company_id: companyId })
+            if (seq !== divisionRequestSeq) return
             const opts = optsRes.data || {}
             divisions.value = opts.divisions || opts.division || []
 
@@ -571,6 +667,7 @@ export function usePurchaseRequisitionForm() {
                 }
             }
         } catch (err) {
+            if (seq !== divisionRequestSeq) return
             console.error('Failed to load divisions:', err)
         }
     }
@@ -583,12 +680,15 @@ export function usePurchaseRequisitionForm() {
     })
 
     const fetchApprovalConfigs = async () => {
+        const seq = ++approvalConfigRequestSeq
+        const requestedCompanyId = form.value.company_id || undefined
         try {
             const res = await getApprovalConfigurations({
                 document_type: 'purchase_requisition',
                 is_active: true,
-                company_id: form.value.company_id || undefined
+                company_id: requestedCompanyId
             })
+            if (seq !== approvalConfigRequestSeq) return
             if (res.data && res.data.length > 0) {
                 availableConfigs.value = res.data
             } else {
@@ -596,9 +696,11 @@ export function usePurchaseRequisitionForm() {
                     document_type: 'purchase_requisition',
                     is_active: true
                 })
+                if (seq !== approvalConfigRequestSeq) return
                 availableConfigs.value = fallbackRes.data || []
             }
         } catch (err) {
+            if (seq !== approvalConfigRequestSeq) return
             console.error('Failed to load approval configurations:', err)
         }
     }
@@ -809,13 +911,20 @@ export function usePurchaseRequisitionForm() {
         }
         
         if (!form.value.company_id) {
-            form.value.company_id = authStore.profile?.company?.id || authStore.profile?.company_id || (companies.value.length > 0 ? companies.value[0].id : 6)
+            form.value.company_id = normalizeCompanyId(
+                authStore.profile?.company?.id
+                || authStore.profile?.company_id
+                || authStore.user?.employee?.company_id
+            )
         }
         if (!form.value.division_id) {
-            form.value.division_id = authStore.profile?.division?.id || authStore.profile?.division_id || (divisions.value.length > 0 ? divisions.value[0].id : 5)
+            form.value.division_id = authStore.profile?.division?.id
+                || authStore.profile?.division_id
+                || authStore.user?.employee?.division_id
+                || null
         }
         if (!form.value.requester_id) {
-            form.value.requester_id = authStore.user?.id || 4
+            form.value.requester_id = authStore.user?.id || null
         }
 
         if (!form.value.company_id) {
@@ -978,6 +1087,14 @@ export function usePurchaseRequisitionForm() {
 
     const focusFirstInvalidField = (delayMs = 100) => {
         setTimeout(() => {
+            if (errors.value['direct_purchase_terms.delivery_address']) {
+                const addrEl = document.getElementById('pr-delivery-address-preview')
+                if (addrEl) {
+                    addrEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                    addrEl.focus?.({ preventScroll: true })
+                    return
+                }
+            }
             const firstErrorEl = document.querySelector('[aria-invalid="true"]')
                 || document.querySelector('[role="alert"], .border-rose-300, .border-rose-400, .border-rose-500, input:invalid')
             if (firstErrorEl) {
@@ -1544,7 +1661,6 @@ export function usePurchaseRequisitionForm() {
 
                     directPurchaseTermsPayload = {
                         payment_terms: form.value.direct_purchase_terms?.payment_terms || '',
-                        delivery_address: form.value.direct_purchase_terms?.delivery_address || '',
                         reference: referenceText,
                     }
                 }
@@ -2035,6 +2151,8 @@ export function usePurchaseRequisitionForm() {
         employeePosition,
         employeeCompanyName,
         employeeDivisionName,
+        deliveryAddressPreview,
+        refreshDeliveryAddress,
 
         // Actions
         createEmptyItemRow,

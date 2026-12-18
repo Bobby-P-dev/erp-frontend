@@ -1,9 +1,15 @@
 <script setup>
+import { unref } from 'vue'
 import ReviewDisclosure from '../../../ui/ReviewDisclosure.vue'
+import CompanyDeliveryAddressPreview from '../../CompanyDeliveryAddressPreview.vue'
+
 defineProps({
     form: { type: Object, required: true },
-    errors: { type: Object, default: () => ({}) }
+    errors: { type: Object, default: () => ({}) },
+    deliveryAddressPreview: { type: Object, default: null },
 })
+
+defineEmits(['refresh-delivery-address'])
 </script>
 
 <template>
@@ -42,22 +48,25 @@ defineProps({
                     Berlaku sampai akhir hari pada tanggal ini, dalam WIB.
                 </p>
             </div>
-        </div>
-        <ReviewDisclosure
-            title="Pengiriman, pembayaran & catatan"
-            :description="[form.delivery_address && 'Alamat diisi', form.payment_terms_requested && 'Pembayaran diisi', form.notes && 'Catatan diisi'].filter(Boolean).join(' · ') || 'Opsional · lengkapi jika ada persyaratan khusus'"
-        >
-            <div class="grid gap-5 sm:grid-cols-2">
-            <div>
-                <label for="rfq-address" class="rfq-field-label">Alamat pengiriman</label
-                ><textarea
-                    id="rfq-address"
-                    v-model="form.delivery_address"
-                    rows="2"
-                    placeholder="Lokasi tujuan pengiriman barang"
+            <div class="sm:col-span-2">
+                <CompanyDeliveryAddressPreview
+                    container-id="rfq-delivery-address-preview"
+                    :status="unref(deliveryAddressPreview?.status) || 'unselected'"
+                    :company-label="unref(deliveryAddressPreview?.companyDisplayLabel) || ''"
+                    :address="unref(deliveryAddressPreview?.address) ?? null"
+                    :error-message="unref(deliveryAddressPreview?.errorMessage) || ''"
+                    :server-error="Array.isArray(errors.delivery_address) ? errors.delivery_address[0] : (errors.delivery_address || '')"
+                    unselected-text="Pilih rencana pengadaan atau pastikan perusahaan pada profil Anda tersedia untuk menampilkan alamat pengiriman."
+                    @refresh="$emit('refresh-delivery-address')"
                 />
             </div>
-            <div>
+        </div>
+        <ReviewDisclosure
+            title="Pembayaran & catatan"
+            :description="[form.payment_terms_requested && 'Pembayaran diisi', form.notes && 'Catatan diisi'].filter(Boolean).join(' · ') || 'Opsional · lengkapi jika ada persyaratan khusus'"
+        >
+            <div class="grid gap-5 sm:grid-cols-2">
+            <div class="sm:col-span-2">
                 <label for="rfq-payment-terms" class="rfq-field-label">Syarat pembayaran</label
                 ><input
                     class="rfq-input"

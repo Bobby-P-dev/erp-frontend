@@ -352,7 +352,7 @@ try {
         assert.equal(requests.length, 0)
         await page.locator('#pr-reference-note').fill('QUO-2026-NEW')
         await page.getByLabel('Ketentuan pembayaran').fill('Net 30')
-        await page.getByLabel('Alamat pengiriman barang').fill('Gudang Cikarang')
+        assert.equal(await page.locator('#pr-delivery-address').count(), 0)
         await page.locator('#input-purpose').fill('PR repeat order dengan PDF')
 
         // Confirmation guard on BOTH radio groups -> Cancel restores checked state & preserves PDF/note with 0 save requests!
@@ -1069,7 +1069,7 @@ try {
 
         await presignedPage.locator('#pr-reference-note').fill('QUO-PRESIGNED')
         await presignedPage.getByLabel('Ketentuan pembayaran').fill('Net 30')
-        await presignedPage.getByLabel('Alamat pengiriman barang').fill('Gudang Bekasi')
+        assert.equal(await presignedPage.locator('#pr-delivery-address').count(), 0)
         await presignedPage.locator('#input-purpose').fill('Uji presigned upload dan replay')
         await presignedPage.getByRole('button', { name: /Lanjut ke Daftar Item/i }).click()
         await presignedPage.getByText('Ketik kode atau nama barang katalog...').click()
@@ -1411,7 +1411,7 @@ try {
             ])
             await ch.setFiles({ name: 'reg.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\nREG') })
             await regPage.getByLabel('Ketentuan pembayaran').fill('Net 30')
-            await regPage.getByLabel('Alamat pengiriman barang').fill('Gudang Reg')
+            assert.equal(await regPage.locator('#pr-delivery-address').count(), 0)
             await regPage.locator('#input-purpose').fill('Uji regresi audit')
             await regPage.getByRole('button', { name: /Lanjut ke Daftar Item/i }).click()
             await regPage.getByText('Ketik kode atau nama barang katalog...').click()

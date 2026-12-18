@@ -165,21 +165,47 @@ export function isReferenceSourceErrorKey(key) {
     )
 }
 
+export function isDeliveryAddressErrorKey(key) {
+    if (!key) return false
+    return key === 'direct_purchase_terms.delivery_address' || key === 'delivery_address'
+}
+
 export function extractFirstReferenceSubmitError(err) {
     const data = err?.response?.data
     const apiErrors = data?.errors
     if (apiErrors && typeof apiErrors === 'object') {
         for (const key of Object.keys(apiErrors)) {
+            if (isDeliveryAddressErrorKey(key)) {
+                const msg = Array.isArray(apiErrors[key]) ? apiErrors[key][0] : apiErrors[key]
+                return {
+                    isReferenceError: false,
+                    isDeliveryAddressError: true,
+                    key,
+                    message: msg || data?.message || 'Alamat pengiriman perusahaan belum diisi. Hubungi admin Master Company.',
+                }
+            }
+        }
+        for (const key of Object.keys(apiErrors)) {
             if (isReferenceSourceErrorKey(key)) {
                 const msg = Array.isArray(apiErrors[key]) ? apiErrors[key][0] : apiErrors[key]
-                return { isReferenceError: true, key, message: msg || data?.message || 'Sumber referensi belum lengkap.' }
+                return {
+                    isReferenceError: true,
+                    isDeliveryAddressError: false,
+                    key,
+                    message: msg || data?.message || 'Sumber referensi belum lengkap.',
+                }
             }
         }
         const firstKey = Object.keys(apiErrors)[0]
         if (firstKey) {
             const msg = Array.isArray(apiErrors[firstKey]) ? apiErrors[firstKey][0] : apiErrors[firstKey]
-            return { isReferenceError: false, key: firstKey, message: msg || data?.message || '' }
+            return {
+                isReferenceError: false,
+                isDeliveryAddressError: false,
+                key: firstKey,
+                message: msg || data?.message || '',
+            }
         }
     }
-    return { isReferenceError: false, key: null, message: data?.message || '' }
+    return { isReferenceError: false, isDeliveryAddressError: false, key: null, message: data?.message || '' }
 }

@@ -175,8 +175,8 @@ onMounted(() => {
                             <td class="py-4 px-5">
                                 <div class="font-mono font-bold text-slate-900 text-sm">{{ inv.rfq?.rfq_number }}</div>
                                 <div class="text-xs text-slate-700 font-medium mt-0.5">{{ inv.rfq?.title }}</div>
-                                <div class="text-[11px] text-slate-400 mt-1">
-                                    Alamat Kirim: {{ inv.rfq?.delivery_address || 'Plant PT Padma Soode Indonesia' }}
+                                <div class="text-[11px] text-slate-500 mt-1 whitespace-pre-line break-words">
+                                    Alamat Kirim: {{ inv.rfq?.delivery_address || 'Belum dicantumkan' }}
                                 </div>
                             </td>
 

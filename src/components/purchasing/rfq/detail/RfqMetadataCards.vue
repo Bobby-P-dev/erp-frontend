@@ -39,7 +39,7 @@ defineProps({
                     <div><dt class="text-slate-500">Asal kebutuhan</dt><dd class="mt-2 text-slate-800">{{ rfqSourceLabel(rfq) }}</dd></div>
                     <div><dt class="text-slate-500">Tanggal terbit</dt><dd class="mt-2 text-slate-800">{{ rfq.issue_date ? formatDate(rfq.issue_date) : 'Belum diterbitkan' }}</dd></div>
                     <div><dt class="text-slate-500">Pembayaran yang diminta</dt><dd class="mt-2 text-slate-800">{{ rfq.payment_terms_requested || 'Belum ditentukan' }}</dd></div>
-                    <div><dt class="text-slate-500">Alamat pengiriman</dt><dd class="mt-2 whitespace-pre-line break-words text-slate-800">{{ rfq.delivery_address || 'Belum ditentukan' }}</dd></div>
+                    <div><dt class="text-slate-500">Alamat pengiriman</dt><dd class="mt-2 whitespace-pre-line break-words select-text text-slate-800">{{ rfq.delivery_address || 'Belum dicantumkan' }}</dd></div>
                     <div v-if="rfq.procurement_plan"><dt class="text-slate-500">Rencana pengadaan <span v-if="rfq.is_multi_source || rfq.procurement_plan.is_consolidated">· Konsolidasi</span></dt><dd class="mt-2 space-y-2 text-slate-800">
                         <p v-if="rfq.source_pp_numbers?.length" class="break-words">{{ rfq.source_pp_numbers.join(', ') }}</p>
                         <RouterLink :to="{ name: 'user.purchasing.plans.detail', params: { id: rfq.procurement_plan_id } }" class="inline-flex items-center gap-2 text-blue-700 underline underline-offset-4">{{ rfq.procurement_plan.pp_number || rfq.procurement_plan.plan_number || `PP #${rfq.procurement_plan_id}` }}<ExternalLink class="size-4 shrink-0" /></RouterLink>

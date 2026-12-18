@@ -2,17 +2,29 @@ import { createServer } from 'vite'
 import assert from 'node:assert/strict'
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright')
 const harness = `import { createApp, h, ref } from 'vue';
+import { createPinia } from 'pinia';
+import { createRouter, createMemoryHistory } from 'vue-router';
 import Route from '/src/components/purchasing/requisition/form/PRProcurementRouteSection.vue';
 import Orders from '/src/components/purchasing/RequisitionPurchaseOrders.vue';
 import GlobalAlertDialog from '/src/components/ui/GlobalAlertDialog.vue';
 import api from '/src/services/api.js'; import '/src/style.css';
 api.defaults.baseURL = location.origin;
-createApp({ setup() {
- const form = ref({ company_id: 1, procurement_route: 'standard', direct_supplier_id: null, direct_supplier_name: '', direct_purchase_terms: {reference:'', payment_terms:'', delivery_address:''} });
+const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:pathMatch(.*)*', name: 'fallback', component: { template: '<div />' } }, { path: '/admin/master/company', name: 'admin.master.company', component: { template: '<div />' } }] });
+const app = createApp({ setup() {
+ const form = ref({ company_id: 1, procurement_route: 'standard', direct_supplier_id: null, direct_supplier_name: '', direct_purchase_terms: {reference:'', payment_terms:''} });
+ const deliveryAddressPreview = {
+  status: ref('resolved'),
+  companyDisplayLabel: ref('PT-1 — PT Fixture Satu'),
+  address: ref('Gudang Bekasi\\nBlok A-1'),
+  errorMessage: ref(''),
+ };
  window.form = form;
  const item = ref({ id: 18, status: 'approved', procurement_route: 'direct_supplier', source_po_groups: [{ supplier_quotation_id: null, supplier_name: 'Repeat Supplier', line_count: 1, quotation_number: 'Previous PO', can_create: true, orders: [] }] });
- return () => h('main', { class: 'p-4 space-y-6' }, [h(Route, {form: form.value}), h(Orders, {item: item.value, onUpdated: value => item.value = value}), h(GlobalAlertDialog)]);
-} }).mount('#app');`
+ return () => h('main', { class: 'p-4 space-y-6' }, [h(Route, {form: form.value, deliveryAddressPreview}), h(Orders, {item: item.value, onUpdated: value => item.value = value}), h(GlobalAlertDialog)]);
+} });
+app.use(createPinia());
+app.use(router);
+app.mount('#app');`
 const server = await createServer({ server: { host: '127.0.0.1', port: 0 }, plugins: [{
     name: 'direct-requisition-test',
     resolveId: id => id === 'virtual:direct-pr' ? '\0direct-pr' : null,
@@ -50,13 +62,13 @@ try {
         await page.getByRole('button', { name: 'Repeat Supplier', exact: true }).click()
         assert.equal(await page.evaluate(() => window.form.value.direct_supplier_id), 7)
         await page.getByLabel('Ketentuan pembayaran').fill('Net 30')
-        await page.getByLabel('Alamat pengiriman').fill('Gudang Bekasi')
+        assert.equal(await page.locator('#pr-delivery-address').count(), 0)
+        assert.match(await page.getByTestId('company-delivery-address-value').innerText(), /Gudang Bekasi/)
         await page.getByRole('combobox', { name: 'Pilih supplier tujuan' }).click()
         await page.getByRole('button', { name: 'Alternate Supplier', exact: true }).click()
         assert.equal(await page.evaluate(() => window.form.value.direct_supplier_id), 8)
         assert.equal(await page.evaluate(() => window.form.value.direct_purchase_terms.reference), '')
         assert.equal(await page.evaluate(() => window.form.value.direct_purchase_terms.payment_terms), 'Net 30')
-        assert.equal(await page.evaluate(() => window.form.value.direct_purchase_terms.delivery_address), 'Gudang Bekasi')
         assert.equal(searches[0].searchParams.get('company_id'), '1')
         assert.equal(searches[0].searchParams.get('is_active'), 'true')
         await page.getByRole('button', { name: 'Buat draft PO', exact: true }).click()

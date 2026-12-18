@@ -186,43 +186,44 @@ describe('3. Approval Service & Mock Fallback Layer', () => {
         assert.ok(delRes);
     });
 
-    it('retrieves pending approvals, history, and count', async () => {
+    it('retrieves pending approvals and count, and propagates auth errors on approval history without mock fallback', async () => {
         const pendingRes = await getPendingApprovals();
         assert.ok(Array.isArray(pendingRes.data));
         assert.ok(pendingRes.data.length > 0);
 
-        const historyRes = await getApprovalHistory();
-        assert.ok(Array.isArray(historyRes.data));
+        await assert.rejects(
+            () => getApprovalHistory(),
+            (err) => err?.response?.status === 401 || err?.response?.status === 403 || err?.response?.status === 404 || !err?.response
+        );
 
         const countRes = await getPendingApprovalCount();
         assert.ok(typeof countRes.count === 'number');
     });
 
-    it('retrieves approval tracker and resolves tracker by document', async () => {
-        const trackerRes = await getApprovalTracker(101);
-        assert.ok(trackerRes.data);
-        assert.ok(trackerRes.data.request);
-        assert.ok(Array.isArray(trackerRes.data.levels));
-        assert.ok(Array.isArray(trackerRes.data.actions));
+    it('propagates auth/not-found errors on approval tracker reads without mock fallback', async () => {
+        await assert.rejects(
+            () => getApprovalTracker(101),
+            (err) => err?.response?.status === 401 || err?.response?.status === 403 || err?.response?.status === 404 || !err?.response
+        );
 
-        const docTrackerRes = await getApprovalTrackerByDocument('purchase_requisition', 1);
-        assert.ok(docTrackerRes.data);
+        await assert.rejects(
+            () => getApprovalTrackerByDocument('purchase_requisition', 1),
+            (err) => err?.response?.status === 401 || err?.response?.status === 403 || err?.response?.status === 404 || !err?.response
+        );
 
         assert.equal(typeof getApprovalLifecycle, 'function');
     });
 
-    it('processes decisions: approve, revision (normalized), reject, and resubmit', async () => {
-        // Approve
-        const approveRes = await approveDocument(101, 'Disetujui untuk operasional');
-        assert.ok(approveRes);
+    it('propagates HTTP auth/access errors on approval decisions and resubmit without mock fallback', async () => {
+        const isAccessOrNetworkErr = (err) =>
+            err?.response?.status === 401
+            || err?.response?.status === 403
+            || err?.response?.status === 404
+            || !err?.response;
 
-        // Request Revision (normalization check: 'revision' -> 'request_revision')
-        const revisionRes = await requestRevisionDocument(102, 'Mohon lengkapi spesifikasi teknis');
-        assert.ok(revisionRes);
-
-        // Resubmit
-        const resubmitRes = await resubmitApprovalRequest(102, { notes: 'Sudah diperbaiki' });
-        assert.ok(resubmitRes);
+        await assert.rejects(() => approveDocument(101, 'Disetujui untuk operasional'), isAccessOrNetworkErr);
+        await assert.rejects(() => requestRevisionDocument(102, 'Mohon lengkapi spesifikasi teknis'), isAccessOrNetworkErr);
+        await assert.rejects(() => resubmitApprovalRequest(102, { notes: 'Sudah diperbaiki' }), isAccessOrNetworkErr);
     });
 });
 
